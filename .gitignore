@@ -1,0 +1,25 @@
+# Go
+bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# env / secrets
+.env
+.env.*
+!.env.example
+
+# tooling
+.claude/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# experiment outputs
+results/
+*.log
+
+# local-only notes
+docs/
