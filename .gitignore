@@ -21,5 +21,6 @@ coverage.*
 results/
 *.log
 
-# local-only notes
-docs/
+# local-only notes (shared contracts are tracked)
+docs/*
+!docs/contracts/

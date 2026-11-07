@@ -96,10 +96,13 @@ services:
         condition: service_healthy
 
   # ---- application services (added in week 2 once the Go template exists) ----
-  # order-api:
-  #   build: { context: ., dockerfile: cmd/order-api/Dockerfile }
-  #   ports: ["8081:8081"]
-  #   depends_on: { redis: { condition: service_healthy }, postgres: { condition: service_healthy } }
+  order-api:
+    build: { context: ., dockerfile: cmd/order-api/Dockerfile }
+    ports: ["8081:8081"]
+    environment:
+      REDIS_ADDR: redis:6379
+      INVENTORY_URL: http://inventory:8082
+    depends_on: { redis: { condition: service_healthy } }
   # inventory:
   #   build: { context: ., dockerfile: cmd/inventory/Dockerfile }
   #   ports: ["8082:8082"]

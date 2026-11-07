@@ -1,0 +1,135 @@
+openapi: 3.0.3
+info:
+  title: Order API
+  version: 1.0.0-draft
+  description: |
+    Flash-sale Order API (owner: A). Prose version with the retry rules:
+    docs/contracts/order-api.md
+servers:
+  - url: http://localhost:8081
+paths:
+  /orders:
+    post:
+      summary: Buy one ticket (quantity 1, limit 1 per user per SKU)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: One key per purchase attempt; reuse it on every retry.
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{8,64}$' }
+        - $ref: '#/components/parameters/RequestID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateOrderRequest' }
+            example: { sku_id: concert-1, user_id: alice }
+      responses:
+        '202':
+          description: Ticket reserved and order queued (Postgres row written later by the Worker).
+          headers:
+            Idempotent-Replayed:
+              description: Present ("true") when this is a replay of an earlier success.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderAccepted' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Retryable' }
+        '500': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Retryable' }
+  /orders/{order_id}:
+    get:
+      summary: Current status of one order
+      parameters:
+        - name: order_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Retryable' }
+  /healthz:
+    get:
+      summary: Health check for the ALB
+      responses:
+        '200': { description: ok }
+  /metrics:
+    get:
+      summary: Prometheus metrics
+      responses:
+        '200': { description: text exposition format }
+components:
+  parameters:
+    RequestID:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: Propagated to downstream services and logs; generated if absent.
+      schema: { type: string }
+  schemas:
+    CreateOrderRequest:
+      type: object
+      required: [sku_id, user_id]
+      properties:
+        sku_id: { type: string, pattern: '^[A-Za-z0-9_-]{1,64}$' }
+        user_id: { type: string, pattern: '^[A-Za-z0-9_-]{1,64}$' }
+    OrderStatus:
+      type: string
+      enum: [PENDING, RESERVED, QUEUED, CONFIRMED, REJECTED, RELEASED, FAILED]
+    OrderAccepted:
+      type: object
+      properties:
+        order_id: { type: string, format: uuid }
+        sku_id: { type: string }
+        user_id: { type: string }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        request_id: { type: string }
+    Order:
+      type: object
+      properties:
+        order_id: { type: string, format: uuid }
+        sku_id: { type: string }
+        user_id: { type: string }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        reason: { type: string, enum: [SOLD_OUT, LIMIT_EXCEEDED, SKU_NOT_FOUND] }
+        created_at: { type: integer, description: Unix ms }
+        updated_at: { type: integer, description: Unix ms }
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              enum: [INVALID_BODY, INVALID_SKU_ID, INVALID_USER_ID, INVALID_IDEMPOTENCY_KEY,
+                     INVALID_ORDER_ID, SKU_NOT_FOUND, ORDER_NOT_FOUND, SOLD_OUT, LIMIT_EXCEEDED,
+                     IDEMPOTENCY_KEY_REUSED, RATE_LIMITED, REDIS_UNAVAILABLE,
+                     INVENTORY_UNAVAILABLE, ORDER_NOT_QUEUED, ORDER_FAILED, ORDER_MISSING]
+            message: { type: string }
+        order_id: { type: string, format: uuid }
+        request_id: { type: string }
+  responses:
+    Error:
+      description: Error (see error.code)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Retryable:
+      description: Temporary; retry after Retry-After seconds with the SAME Idempotency-Key.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

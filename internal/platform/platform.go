@@ -1,0 +1,175 @@
+// Package platform is the shared service template. Every service in the
+// project (order-api, inventory, worker) builds its HTTP server from here so
+// that logging, request IDs, metrics, health checks and shutdown behave the
+// same way everywhere.
+//
+// A new service only needs:
+//
+//	srv := platform.New("my-service")
+//	srv.Router.POST("/things", handler)
+//	srv.Run()
+package platform
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+// RequestIDHeader is propagated across every service hop, so one fan's
+// request can be followed through Order API -> Inventory -> Worker logs.
+const RequestIDHeader = "X-Request-ID"
+
+const requestIDKey = "request_id"
+
+// RED metrics, shared by every service. The "service" label lets one Grafana
+// dashboard show all of them; "endpoint" is the route template, not the raw
+// path, so label cardinality stays bounded.
+var (
+	requestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "http_requests_total",
+		Help: "Total HTTP requests.",
+	}, []string{"service", "method", "endpoint", "status"})
+
+	requestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "http_request_duration_seconds",
+		Help:    "HTTP request latency in seconds.",
+		Buckets: []float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5},
+	}, []string{"service", "method", "endpoint"})
+
+	inFlight = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "http_requests_in_flight",
+		Help: "HTTP requests currently being served.",
+	}, []string{"service"})
+)
+
+// Server bundles the router with the service's name and logger.
+type Server struct {
+	Name   string
+	Router *gin.Engine
+	Log    *slog.Logger
+	Port   string
+}
+
+// New builds a gin engine with the standard middleware and the /healthz and
+// /metrics endpoints already registered.
+func New(name string) *Server {
+	gin.SetMode(gin.ReleaseMode)
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", name)
+	slog.SetDefault(log)
+
+	r := gin.New()
+	r.Use(gin.Recovery(), requestID(), observe(name, log))
+	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok", "service": name}) })
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+
+	return &Server{Name: name, Router: r, Log: log, Port: Env("PORT", "8080")}
+}
+
+// Run serves until SIGINT/SIGTERM, then drains in-flight requests. ECS sends
+// SIGTERM before stopping a task, so a scale-in does not cut off orders.
+func (s *Server) Run() {
+	httpSrv := &http.Server{
+		Addr:              ":" + s.Port,
+		Handler:           s.Router,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		s.Log.Info("listening", "port", s.Port)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.Log.Error("server failed", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	s.Log.Info("shutting down")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(ctx)
+}
+
+// RequestID returns the request ID attached by the middleware.
+func RequestID(c *gin.Context) string { return c.GetString(requestIDKey) }
+
+// requestID reuses the caller's X-Request-ID or mints one, and echoes it back.
+func requestID() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id := c.GetHeader(RequestIDHeader)
+		if id == "" {
+			id = uuid.NewString()
+		}
+		c.Set(requestIDKey, id)
+		c.Header(RequestIDHeader, id)
+		c.Next()
+	}
+}
+
+// observe records RED metrics and writes one JSON access-log line per request.
+func observe(service string, log *slog.Logger) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.URL.Path == "/metrics" {
+			c.Next()
+			return
+		}
+		start := time.Now()
+		inFlight.WithLabelValues(service).Inc()
+		c.Next()
+		inFlight.WithLabelValues(service).Dec()
+
+		endpoint := c.FullPath()
+		if endpoint == "" {
+			endpoint = "unmatched"
+		}
+		status := c.Writer.Status()
+		elapsed := time.Since(start)
+		requestsTotal.WithLabelValues(service, c.Request.Method, endpoint, strconv.Itoa(status)).Inc()
+		requestDuration.WithLabelValues(service, c.Request.Method, endpoint).Observe(elapsed.Seconds())
+
+		log.Info("request",
+			"request_id", RequestID(c),
+			"method", c.Request.Method,
+			"endpoint", endpoint,
+			"status", status,
+			"latency_ms", float64(elapsed.Microseconds())/1000,
+		)
+	}
+}
+
+// Env reads a string setting with a default.
+func Env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// EnvInt reads an integer setting with a default.
+func EnvInt(key string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}
+
+// EnvDuration reads a duration setting ("300ms", "2s") with a default.
+func EnvDuration(key string, def time.Duration) time.Duration {
+	if v, err := time.ParseDuration(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}
