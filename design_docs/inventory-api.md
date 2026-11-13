@@ -1,0 +1,44 @@
+# Inventory API（owner: B）
+
+调用方：Order API。Redis 键和状态见 [redis-keys.md](redis-keys.md)。
+
+## 预留库存
+
+`POST /reservations`
+
+**请求体**
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `order_id` | string（UUID） | 是 | 由 Order API 生成，同一单重试时不变 |
+| `user_id` | string | 是 | 用于限购 |
+| `sku_id` | string | 是 | 必须是 seed 里写过的 sku |
+
+request id 放在 header 里，由服务模板统一处理（owner: A）。
+
+**返回**
+
+| HTTP | 什么情况 | 返回体 |
+|---|---|---|
+| 201 | 新扣成功，MQ 已确认收到 | `{"order_id": "...", "status": "reserved"}` |
+| 200 | 之前已经扣过（状态是 `reserved` 或 `confirmed`），这次又补发了一遍 MQ | `{"order_id": "...", "status": "<当前状态>"}` |
+| 400 | 字段缺失或格式错误 | `{"error_code": "INVALID_REQUEST", "message": "..."}` |
+| 404 | sku 不存在 | `{"error_code": "SKU_NOT_FOUND", ...}` |
+| 409 | 售罄 | `{"error_code": "SOLD_OUT", ...}` |
+| 409 | 该用户已买过这个 sku | `{"error_code": "LIMIT_EXCEEDED", ...}` |
+| 503 | 发 MQ 失败，已回滚，可以重试 | `{"error_code": "MQ_UNAVAILABLE", ...}` |
+| 503 | 等 MQ 确认超时，**没有回滚**，可以重试 | `{"error_code": "MQ_TIMEOUT", ...}` |
+| 503 | Redis 不可用 | `{"error_code": "REDIS_UNAVAILABLE", ...}` |
+
+调用方怎么处理：
+- 201 和 200 都算成功
+- 409 不要重试
+- 503 可以用**同一个 order_id** 重试
+
+## 行为约定
+
+- **幂等**：同一个 order_id 不管请求几次，库存只扣一次。
+- **已扣过也要补发 MQ**：Lua 返回"已扣过"时，Inventory 分不出上一次的 MQ 到底发出去没有，所以要再发一次。MQ 消息是**至少一次投递**，Worker 必须按 order_id 去重（owner: C）。
+- 有一种情况没人兜底：扣完库存后 Inventory 崩了，Order API 也没有重试。这时 `order:{order_id}` 会一直停在 `reserved`。这种订单留给对账脚本处理（owner: C）。
+
+`error_code` 的取值是全组共用的，需要和 A、C 确认。
