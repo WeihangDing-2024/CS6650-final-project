@@ -106,6 +106,10 @@ func (s *Server) Run() {
 // RequestID returns the request ID attached by the middleware.
 func RequestID(c *gin.Context) string { return c.GetString(requestIDKey) }
 
+// Logger returns the default logger with this request's ID already attached,
+// so every line a handler writes can be joined with the access log.
+func Logger(c *gin.Context) *slog.Logger { return slog.Default().With("request_id", RequestID(c)) }
+
 // requestID reuses the caller's X-Request-ID or mints one, and echoes it back.
 func requestID() gin.HandlerFunc {
 	return func(c *gin.Context) {

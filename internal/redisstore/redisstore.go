@@ -1,45 +1,144 @@
-// Package redisstore is the single source of truth for the Redis layout.
-// Every service goes through these helpers instead of building key strings
-// by hand, so a key rename happens in one place.
+// Package redisstore is the one place that knows Redis key names and runs the
+// Lua scripts, so every service agrees on the layout.
 //
-// Full description: docs/contracts/redis-schema.md
+// Ownership (who defines each key):
+//   - B (Inventory): stock:, buyers:, order:   -> design_docs/redis-keys.md
+//   - A (Order API): idem:, ratelimit:         -> design_docs/order-api-redis-keys.md
 package redisstore
 
 import (
 	"context"
 	_ "embed"
 	"errors"
-	"strconv"
+	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// ---- keys ----------------------------------------------------------------
+// ---- keys owned by B (design_docs/redis-keys.md) ----------------------------
 
-// StockKey holds the remaining stock of one SKU (STRING, integer).
+// StockKey: remaining stock of one sku (STRING, integer). Written by seed.
 func StockKey(skuID string) string { return "stock:" + skuID }
 
-// ReservedKey holds the order_ids that already took one unit (SET).
-func ReservedKey(skuID string) string { return "reserved:" + skuID }
-
-// BuyersKey holds the user_ids that already bought this SKU (SET), for the
-// one-per-user purchase limit.
+// BuyersKey: user_ids that bought this sku (SET), for the one-per-user limit.
 func BuyersKey(skuID string) string { return "buyers:" + skuID }
 
-// OrderKey holds one order's current state (HASH).
+// OrderKey: one order's status (STRING). Missing = never processed.
 func OrderKey(orderID string) string { return "order:" + orderID }
 
-// IdemKey maps a client's Idempotency-Key to the order it created (STRING,
-// expires). Scoped by user so two users can't collide on the same key.
+// ---- keys owned by A (design_docs/order-api-redis-keys.md) ------------------
+
+// IdemKey: what one Idempotency-Key is bound to (HASH, expires). Scoped by
+// user so two users' clients can't collide on the same key.
 func IdemKey(userID, idemKey string) string { return "idem:" + userID + ":" + idemKey }
 
-// RateKey is one window of the global (RATE_LIMIT_MODE=redis) rate limiter
-// (STRING counter, expires after 2 windows).
+// RateKey: one window of the global (RATE_LIMIT_MODE=redis) rate limiter.
 func RateKey(window string) string { return "ratelimit:" + window }
 
-// IncrWindow increments a rate-limit window counter and sets its TTL, in one
-// round trip.
+// ---- order status (value of order:<order_id>) ------------------------------
+
+type Status string
+
+const (
+	StatusNone      Status = ""          // key missing: never reserved
+	StatusReserved  Status = "reserved"  // stock taken; MQ published or being published
+	StatusReleased  Status = "released"  // MQ publish failed, stock given back
+	StatusConfirmed Status = "confirmed" // Worker wrote the row to Postgres
+)
+
+// reserve.lua results.
+const (
+	ReserveOK              = "OK"
+	ReserveAlreadyReserved = "ALREADY_RESERVED"
+	ReserveLimitExceeded   = "LIMIT_EXCEEDED"
+	ReserveSKUNotFound     = "SKU_NOT_FOUND"
+	ReserveSoldOut         = "SOLD_OUT"
+)
+
+// ---- scripts ---------------------------------------------------------------
+
+var (
+	//go:embed lua/claim.lua
+	claimSrc string
+	//go:embed lua/reserve.lua
+	reserveSrc string
+	//go:embed lua/release.lua
+	releaseSrc string
+
+	// redis.Script sends EVALSHA and falls back to EVAL on NOSCRIPT.
+	claimScript   = redis.NewScript(claimSrc)
+	reserveScript = redis.NewScript(reserveSrc)
+	releaseScript = redis.NewScript(releaseSrc)
+)
+
+type Store struct{ RDB *redis.Client }
+
+func New(rdb *redis.Client) *Store { return &Store{RDB: rdb} }
+
+// Warmup opens a connection and loads the Lua scripts into Redis' script
+// cache. Without it the first request pays for a new TCP connection plus an
+// EVALSHA -> NOSCRIPT -> EVAL round trip (measured 357 ms locally), which
+// blows through a 200 ms request timeout.
+func (s *Store) Warmup(ctx context.Context) error {
+	if err := s.RDB.Ping(ctx).Err(); err != nil {
+		return err
+	}
+	for _, sc := range []*redis.Script{claimScript, reserveScript, releaseScript} {
+		if err := sc.Load(ctx, s.RDB).Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- Order API (A) ---------------------------------------------------------
+
+// Claim is what an idempotency key is bound to.
+type Claim struct {
+	OrderID string
+	IsNew   bool   // true: this request is the first to use the key
+	ReqHash string // fingerprint of the first request's body
+	Result  string // remembered rejection error_code, "" if none
+}
+
+// ClaimKey binds (userID, idemKey) to candidateID if the key is new;
+// otherwise returns what the key was bound to before. One atomic call.
+func (s *Store) ClaimKey(ctx context.Context, userID, idemKey, candidateID, reqHash string, ttl time.Duration) (Claim, error) {
+	res, err := claimScript.Run(ctx, s.RDB,
+		[]string{IdemKey(userID, idemKey)},
+		candidateID, reqHash, time.Now().UnixMilli(), int(ttl.Seconds()),
+	).Slice()
+	if err != nil {
+		return Claim{}, err
+	}
+	if len(res) != 4 {
+		return Claim{}, errors.New("claim.lua: unexpected reply")
+	}
+	isNew, _ := res[0].(int64)
+	c := Claim{IsNew: isNew == 1}
+	c.OrderID, _ = res[1].(string)
+	c.ReqHash, _ = res[2].(string)
+	c.Result, _ = res[3].(string)
+	return c, nil
+}
+
+// RememberResult stores a final rejection on the key so a retry is answered
+// without calling Inventory again.
+func (s *Store) RememberResult(ctx context.Context, userID, idemKey, errorCode string) error {
+	return s.RDB.HSet(ctx, IdemKey(userID, idemKey), "result", errorCode).Err()
+}
+
+// OrderStatus reads order:<orderID>. StatusNone if the key does not exist.
+func (s *Store) OrderStatus(ctx context.Context, orderID string) (Status, error) {
+	v, err := s.RDB.Get(ctx, OrderKey(orderID)).Result()
+	if errors.Is(err, redis.Nil) {
+		return StatusNone, nil
+	}
+	return Status(v), err
+}
+
+// IncrWindow increments a rate-limit window and sets its TTL, in one round trip.
 func (s *Store) IncrWindow(ctx context.Context, key string, ttl time.Duration) (int64, error) {
 	var incr *redis.IntCmd
 	_, err := s.RDB.Pipelined(ctx, func(p redis.Pipeliner) error {
@@ -53,175 +152,62 @@ func (s *Store) IncrWindow(ctx context.Context, key string, ttl time.Duration) (
 	return incr.Val(), nil
 }
 
-// ---- order states ----------------------------------------------------------
+// ---- Inventory (B) ---------------------------------------------------------
 
-// Status is the value of the "status" field in order:<order_id>.
-type Status string
-
-const (
-	StatusPending   Status = "PENDING"   // Order API claimed the idempotency key; stock not touched yet
-	StatusReserved  Status = "RESERVED"  // reserve.lua took one unit of stock
-	StatusQueued    Status = "QUEUED"    // Inventory published OrderReserved to RabbitMQ  <- fan sees success here
-	StatusConfirmed Status = "CONFIRMED" // Worker wrote the row to Postgres
-	StatusRejected  Status = "REJECTED"  // sold out / limit / unknown sku (see "reason")
-	StatusReleased  Status = "RELEASED"  // release.lua gave the unit back (MQ publish failed)
-	StatusFailed    Status = "FAILED"    // Worker gave up (message went to the DLQ)
-)
-
-// Reserve results returned by reserve.lua.
-const (
-	ReserveOK              = "OK"
-	ReserveAlreadyReserved = "ALREADY_RESERVED"
-	ReserveLimitExceeded   = "LIMIT_EXCEEDED"
-	ReserveSKUNotFound     = "SKU_NOT_FOUND"
-	ReserveSoldOut         = "SOLD_OUT"
-)
-
-// Order is the decoded order:<order_id> hash.
-type Order struct {
-	OrderID   string `json:"order_id"`
-	SKUID     string `json:"sku_id"`
-	UserID    string `json:"user_id"`
-	Status    Status `json:"status"`
-	Reason    string `json:"reason,omitempty"`
-	ReqHash   string `json:"-"`
-	CreatedAt int64  `json:"created_at"` // unix ms
-	UpdatedAt int64  `json:"updated_at"` // unix ms
-}
-
-// ---- scripts ---------------------------------------------------------------
-
-var (
-	//go:embed lua/claim.lua
-	claimSrc string
-	//go:embed lua/reserve.lua
-	reserveSrc string
-	//go:embed lua/release.lua
-	releaseSrc string
-
-	// redis.Script sends EVALSHA first and falls back to EVAL, so the script
-	// body only crosses the network once per Redis restart.
-	claimScript   = redis.NewScript(claimSrc)
-	reserveScript = redis.NewScript(reserveSrc)
-	releaseScript = redis.NewScript(releaseSrc)
-)
-
-// Store wraps a Redis client with the project's operations.
-type Store struct{ RDB *redis.Client }
-
-func New(rdb *redis.Client) *Store { return &Store{RDB: rdb} }
-
-func nowMs() int64 { return time.Now().UnixMilli() }
-
-// Claim is the Order API's idempotency check. If (userID, idemKey) is new it
-// stores newOrderID and creates order:<newOrderID> as PENDING, returning
-// (newOrderID, true). If the key was used before it returns the original
-// order_id and false. Both happen in one atomic Lua call.
-func (s *Store) Claim(ctx context.Context, userID, idemKey, newOrderID, skuID, reqHash string, ttl time.Duration) (string, bool, error) {
-	res, err := claimScript.Run(ctx, s.RDB,
-		[]string{IdemKey(userID, idemKey), OrderKey(newOrderID)},
-		newOrderID, skuID, userID, reqHash, nowMs(), int(ttl.Seconds()),
-	).Slice()
+// Reserve runs reserve.lua. Returns one of the Reserve* results and the
+// order's status after the call ("reserved"/"confirmed" when it succeeded or
+// was already reserved).
+func (s *Store) Reserve(ctx context.Context, orderID, skuID, userID string) (string, Status, error) {
+	res, err := reserveScript.Run(ctx, s.RDB,
+		[]string{StockKey(skuID), BuyersKey(skuID), OrderKey(orderID)}, userID,
+	).StringSlice()
 	if err != nil {
-		return "", false, err
+		return "", "", err
 	}
 	if len(res) != 2 {
-		return "", false, errors.New("claim.lua: unexpected reply")
+		return "", "", fmt.Errorf("reserve.lua: unexpected reply %v", res)
 	}
-	isNew, _ := res[0].(int64)
-	orderID, _ := res[1].(string)
-	return orderID, isNew == 1, nil
+	return res[0], Status(res[1]), nil
 }
 
-// Warmup opens a connection and loads the Lua scripts into Redis' script
-// cache. Call it at startup: otherwise the first request pays for a new TCP
-// connection plus an EVALSHA -> NOSCRIPT -> EVAL round trip and can blow
-// through a tight per-request timeout.
-func (s *Store) Warmup(ctx context.Context) error {
-	if err := s.RDB.Ping(ctx).Err(); err != nil {
-		return err
-	}
-	for _, sc := range []*redis.Script{claimScript, reserveScript, releaseScript} {
-		if err := sc.Load(ctx, s.RDB).Err(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// GetOrder reads order:<orderID>. found is false if the key does not exist.
-func (s *Store) GetOrder(ctx context.Context, orderID string) (Order, bool, error) {
-	m, err := s.RDB.HGetAll(ctx, OrderKey(orderID)).Result()
-	if err != nil || len(m) == 0 {
-		return Order{}, false, err
-	}
-	created, _ := strconv.ParseInt(m["created_at"], 10, 64)
-	updated, _ := strconv.ParseInt(m["updated_at"], 10, 64)
-	return Order{
-		OrderID:   m["order_id"],
-		SKUID:     m["sku_id"],
-		UserID:    m["user_id"],
-		Status:    Status(m["status"]),
-		Reason:    m["reason"],
-		ReqHash:   m["req_hash"],
-		CreatedAt: created,
-		UpdatedAt: updated,
-	}, true, nil
-}
-
-// SetStatus updates an order's status (and optional reason).
-func (s *Store) SetStatus(ctx context.Context, orderID string, st Status, reason string) error {
-	fields := []any{"status", string(st), "updated_at", nowMs()}
-	if reason != "" {
-		fields = append(fields, "reason", reason)
-	}
-	return s.RDB.HSet(ctx, OrderKey(orderID), fields...).Err()
-}
-
-// Reserve runs reserve.lua (Inventory). Returns one of the Reserve* constants.
-func (s *Store) Reserve(ctx context.Context, orderID, skuID, userID string) (string, error) {
-	return reserveScript.Run(ctx, s.RDB,
-		[]string{StockKey(skuID), ReservedKey(skuID), BuyersKey(skuID), OrderKey(orderID)},
-		orderID, userID, nowMs(),
-	).Text()
-}
-
-// Release runs release.lua (Inventory, after a failed MQ publish).
+// Release runs release.lua. Only after an explicit MQ publish failure.
 // Returns "RELEASED" or "NOT_RESERVED".
 func (s *Store) Release(ctx context.Context, orderID, skuID, userID string) (string, error) {
 	return releaseScript.Run(ctx, s.RDB,
-		[]string{StockKey(skuID), ReservedKey(skuID), BuyersKey(skuID), OrderKey(orderID)},
-		orderID, userID, nowMs(),
+		[]string{StockKey(skuID), BuyersKey(skuID), OrderKey(orderID)}, userID,
 	).Text()
 }
 
-// Seed resets one SKU before a sale: stock = n, no reservations, no buyers.
+// SetStatus sets order:<orderID> (the Worker uses it for "confirmed").
+func (s *Store) SetStatus(ctx context.Context, orderID string, st Status) error {
+	return s.RDB.Set(ctx, OrderKey(orderID), string(st), 0).Err()
+}
+
+// Seed sets one sku's stock and clears its buyers. For tests and the stub;
+// real experiment runs use `make seed` (scripts/seed.py).
 func (s *Store) Seed(ctx context.Context, skuID string, n int) error {
 	_, err := s.RDB.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		p.Set(ctx, StockKey(skuID), n, 0)
-		p.Del(ctx, ReservedKey(skuID), BuyersKey(skuID))
+		p.Del(ctx, BuyersKey(skuID))
 		return nil
 	})
 	return err
 }
 
-// Invariant is the oversell check: for every SKU,
+// Invariant is the oversell check. Each successful reserve adds exactly one
+// buyer and takes exactly one unit, and release undoes both, so at all times
 //
-//	stock + |reserved| == initial stock   and   |reserved| == |buyers|
-//
-// An oversell shows up as stock < 0 or reserved > initial.
+//	stock + buyers == initial stock,   stock >= 0
 type Invariant struct {
-	Stock    int64 `json:"stock"`
-	Reserved int64 `json:"reserved"`
-	Buyers   int64 `json:"buyers"`
+	Stock  int64 `json:"stock"`
+	Buyers int64 `json:"buyers"`
 }
 
 func (s *Store) Check(ctx context.Context, skuID string) (Invariant, error) {
 	var stock *redis.StringCmd
-	var reserved, buyers *redis.IntCmd
+	var buyers *redis.IntCmd
 	_, err := s.RDB.Pipelined(ctx, func(p redis.Pipeliner) error {
 		stock = p.Get(ctx, StockKey(skuID))
-		reserved = p.SCard(ctx, ReservedKey(skuID))
 		buyers = p.SCard(ctx, BuyersKey(skuID))
 		return nil
 	})
@@ -229,5 +215,5 @@ func (s *Store) Check(ctx context.Context, skuID string) (Invariant, error) {
 		return Invariant{}, err
 	}
 	n, _ := stock.Int64()
-	return Invariant{Stock: n, Reserved: reserved.Val(), Buyers: buyers.Val()}, nil
+	return Invariant{Stock: n, Buyers: buyers.Val()}, nil
 }

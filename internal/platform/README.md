@@ -26,7 +26,7 @@ import (
 func main() {
 	srv := platform.New("inventory")           // 1. name = "service" label in metrics/logs
 	if srv.Port == "8080" { srv.Port = "8082" } // 2. project port (PORT env overrides)
-	srv.Router.POST("/inventory/reserve", func(c *gin.Context) { // 3. your routes
+	srv.Router.POST("/reservations", func(c *gin.Context) { // 3. your routes
 		c.JSON(200, gin.H{"request_id": platform.RequestID(c)})
 	})
 	srv.Run()                                   // 4. blocks until SIGTERM
@@ -43,4 +43,5 @@ a goroutine before `srv.Run()`.
 ## Redis
 
 Use `internal/redisstore` for every Redis access — key names and Lua scripts
-live there. See `docs/contracts/redis-schema.md`.
+live there. See `design_docs/redis-keys.md` (B's keys) and
+`design_docs/order-api-redis-keys.md` (A's keys).

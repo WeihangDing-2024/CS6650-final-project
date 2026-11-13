@@ -42,7 +42,8 @@ cmd/<service>/            Go services; cmd/inventory-stub is a temporary stand-i
 internal/platform/        shared service template (owner A) -- see its README
 internal/redisstore/      Redis keys + Lua scripts (claim / reserve / release)
 internal/orderapi/        Order API handlers (owner A)
-docs/contracts/           order-api.md, order-api.openapi.yaml, redis-schema.md
+design_docs/              contracts: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A),
+                          order-reserved (proposed by A, for B + C)
 ```
 
 ## Ownership

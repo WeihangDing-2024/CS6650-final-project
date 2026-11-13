@@ -1,11 +1,12 @@
-// inventory-stub is a TEMPORARY stand-in for B's Inventory service so the
-// Order API can be run and curl-tested end to end before the real one lands.
-// It follows the contract in docs/contracts/order-api.md but publishes to a
-// log line instead of RabbitMQ. Delete this directory once cmd/inventory exists.
+// inventory-stub is a TEMPORARY stand-in for B's Inventory service, so the
+// Order API can be run and curl-tested end to end before cmd/inventory exists.
+// It follows design_docs/inventory-api.md, but "publishes" to a log line
+// instead of RabbitMQ. Delete this directory once cmd/inventory lands.
 //
-//	SEED_SKU=concert-1 SEED_STOCK=100 go run ./cmd/inventory-stub
-//	MQ_FAIL_RATE=0.2 ...   simulate RabbitMQ publish failures (-> RELEASED)
-//	DELAY=2s ...           simulate a slow Inventory (-> Order API timeout path)
+//	SEED_SKU=sku-1 SEED_STOCK=100 go run ./cmd/inventory-stub   # Redis only, no `make seed` needed
+//	MQ_FAIL_RATE=0.2     simulate explicit publish failures  -> rollback, 503 MQ_UNAVAILABLE
+//	MQ_TIMEOUT_RATE=0.2  simulate confirm timeouts           -> NO rollback, 503 MQ_TIMEOUT
+//	DELAY=2s             simulate a slow Inventory           -> Order API timeout path
 package main
 
 import (
@@ -29,6 +30,7 @@ func main() {
 	}
 	store := rs.New(redis.NewClient(&redis.Options{Addr: platform.Env("REDIS_ADDR", "localhost:6379")}))
 	failRate, _ := strconv.ParseFloat(platform.Env("MQ_FAIL_RATE", "0"), 64)
+	timeoutRate, _ := strconv.ParseFloat(platform.Env("MQ_TIMEOUT_RATE", "0"), 64)
 	delay := platform.EnvDuration("DELAY", 0)
 
 	if err := store.Warmup(context.Background()); err != nil {
@@ -43,46 +45,64 @@ func main() {
 		}
 	}
 
-	srv.Router.POST("/inventory/reserve", func(c *gin.Context) {
+	fail := func(c *gin.Context, status int, code string) {
+		c.JSON(status, gin.H{"error_code": code, "message": code})
+	}
+
+	srv.Router.POST("/reservations", func(c *gin.Context) {
 		var req struct {
 			OrderID string `json:"order_id"`
-			SKUID   string `json:"sku_id"`
 			UserID  string `json:"user_id"`
+			SKUID   string `json:"sku_id"`
 		}
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"result": "BAD_REQUEST"})
+		if err := c.ShouldBindJSON(&req); err != nil || req.OrderID == "" || req.UserID == "" || req.SKUID == "" {
+			fail(c, http.StatusBadRequest, "INVALID_REQUEST")
 			return
 		}
 		time.Sleep(delay)
 		ctx := c.Request.Context()
 
-		res, err := store.Reserve(ctx, req.OrderID, req.SKUID, req.UserID)
+		result, status, err := store.Reserve(ctx, req.OrderID, req.SKUID, req.UserID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"order_id": req.OrderID, "result": "ERROR"})
+			fail(c, http.StatusServiceUnavailable, "REDIS_UNAVAILABLE")
 			return
 		}
-		switch res {
-		case rs.ReserveOK, rs.ReserveAlreadyReserved:
-			// ALREADY_RESERVED means an earlier attempt deducted stock but we
-			// can't know if it published, so publish (again). The Worker
-			// dedupes on order_id.
-			if rand.Float64() < failRate {
-				_, _ = store.Release(ctx, req.OrderID, req.SKUID, req.UserID)
-				c.JSON(http.StatusServiceUnavailable, gin.H{"order_id": req.OrderID, "result": "RELEASED"})
-				return
-			}
-			srv.Log.Info("published OrderReserved (stub)", "order_id", req.OrderID, "request_id", platform.RequestID(c))
-			_ = store.SetStatus(ctx, req.OrderID, rs.StatusQueued, "")
-			c.JSON(http.StatusOK, gin.H{"order_id": req.OrderID, "result": "QUEUED"})
-		default: // SOLD_OUT, LIMIT_EXCEEDED, SKU_NOT_FOUND
-			c.JSON(http.StatusOK, gin.H{"order_id": req.OrderID, "result": res})
+		switch result {
+		case rs.ReserveSoldOut, rs.ReserveLimitExceeded:
+			fail(c, http.StatusConflict, result)
+			return
+		case rs.ReserveSKUNotFound:
+			fail(c, http.StatusNotFound, result)
+			return
 		}
+
+		// OK or ALREADY_RESERVED: publish (again). On ALREADY_RESERVED we can't
+		// know whether the earlier publish happened; the Worker dedupes on order_id.
+		switch r := rand.Float64(); {
+		case r < failRate:
+			if result == rs.ReserveOK { // only roll back what this call took
+				_, _ = store.Release(ctx, req.OrderID, req.SKUID, req.UserID)
+			}
+			fail(c, http.StatusServiceUnavailable, "MQ_UNAVAILABLE")
+			return
+		case r < failRate+timeoutRate:
+			fail(c, http.StatusServiceUnavailable, "MQ_TIMEOUT") // message may be queued: no rollback
+			return
+		}
+		platform.Logger(c).Info("published OrderReserved (stub)", "order_id", req.OrderID)
+
+		code := http.StatusCreated
+		if result == rs.ReserveAlreadyReserved {
+			code = http.StatusOK
+		}
+		c.JSON(code, gin.H{"order_id": req.OrderID, "status": status})
 	})
 
-	srv.Router.GET("/inventory/:sku_id/check", func(c *gin.Context) {
+	// Not part of B's API: oversell check for manual testing.
+	srv.Router.GET("/stub/check/:sku_id", func(c *gin.Context) {
 		inv, err := store.Check(c.Request.Context(), c.Param("sku_id"))
 		if err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+			fail(c, http.StatusServiceUnavailable, "REDIS_UNAVAILABLE")
 			return
 		}
 		c.JSON(http.StatusOK, inv)

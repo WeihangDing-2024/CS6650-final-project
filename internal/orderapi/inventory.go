@@ -5,40 +5,42 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/http"
-
-	"github.com/gin-gonic/gin"
 
 	"flashsale/internal/platform"
 )
 
-// Inventory results (the "result" field of POST /inventory/reserve).
-// See docs/contracts/order-api.md, section "Order API -> Inventory".
+// Inventory error codes (design_docs/inventory-api.md).
 const (
-	ResultQueued        = "QUEUED"         // stock deducted AND OrderReserved published
-	ResultSoldOut       = "SOLD_OUT"       // 200
-	ResultLimitExceeded = "LIMIT_EXCEEDED" // 200
-	ResultSKUNotFound   = "SKU_NOT_FOUND"  // 200
-	ResultReleased      = "RELEASED"       // 503: publish failed, stock given back
+	CodeSoldOut          = "SOLD_OUT"          // 409
+	CodeLimitExceeded    = "LIMIT_EXCEEDED"    // 409
+	CodeSKUNotFound      = "SKU_NOT_FOUND"     // 404
+	CodeMQUnavailable    = "MQ_UNAVAILABLE"    // 503, rolled back
+	CodeMQTimeout        = "MQ_TIMEOUT"        // 503, NOT rolled back
+	CodeRedisUnavailable = "REDIS_UNAVAILABLE" // 503
 )
 
-// ReserveRequest is the body Order API sends to Inventory.
+// ReserveRequest is the body of POST /reservations.
 type ReserveRequest struct {
 	OrderID string `json:"order_id"`
-	SKUID   string `json:"sku_id"`
 	UserID  string `json:"user_id"`
+	SKUID   string `json:"sku_id"`
 }
 
-type reserveResponse struct {
-	OrderID string `json:"order_id"`
-	Result  string `json:"result"`
+// ReserveReply is Inventory's answer, whatever the HTTP status.
+type ReserveReply struct {
+	HTTPStatus int
+	Status     string // "reserved"/"confirmed" on 200/201
+	ErrorCode  string // set on 4xx/5xx
 }
 
-// Inventory is what Order API needs from the Inventory service. An interface
-// so tests can swap in a fake.
+// Inventory is what the Order API needs from the Inventory service; an
+// interface so tests can use a fake.
 type Inventory interface {
-	Reserve(ctx context.Context, req ReserveRequest, requestID string) (string, error)
+	// Reserve returns an error only when there is no usable answer (timeout,
+	// connection refused, undecodable body); the reservation may or may not
+	// have happened.
+	Reserve(ctx context.Context, req ReserveRequest, requestID string) (ReserveReply, error)
 }
 
 // HTTPInventory calls the real Inventory service through its ALB.
@@ -47,35 +49,27 @@ type HTTPInventory struct {
 	Client  *http.Client
 }
 
-func (h *HTTPInventory) Reserve(ctx context.Context, req ReserveRequest, requestID string) (string, error) {
+func (h *HTTPInventory) Reserve(ctx context.Context, req ReserveRequest, requestID string) (ReserveReply, error) {
 	body, _ := json.Marshal(req)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+"/inventory/reserve", bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+"/reservations", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return ReserveReply{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set(platform.RequestIDHeader, requestID)
 
 	resp, err := h.Client.Do(httpReq)
 	if err != nil {
-		return "", err // includes context deadline exceeded
+		return ReserveReply{}, err
 	}
 	defer resp.Body.Close()
 
-	var out reserveResponse
+	var out struct {
+		Status    string `json:"status"`
+		ErrorCode string `json:"error_code"`
+	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("inventory: status %d, undecodable body: %w", resp.StatusCode, err)
+		return ReserveReply{}, fmt.Errorf("inventory: status %d, undecodable body: %w", resp.StatusCode, err)
 	}
-	switch {
-	case resp.StatusCode == http.StatusOK:
-		return out.Result, nil
-	case resp.StatusCode == http.StatusServiceUnavailable && out.Result == ResultReleased:
-		return ResultReleased, nil
-	default:
-		return "", fmt.Errorf("inventory: status %d result %q", resp.StatusCode, out.Result)
-	}
-}
-
-func slogWarn(c *gin.Context, msg, orderID string, err error) {
-	slog.Warn(msg, "request_id", platform.RequestID(c), "order_id", orderID, "err", err)
+	return ReserveReply{HTTPStatus: resp.StatusCode, Status: out.Status, ErrorCode: out.ErrorCode}, nil
 }
