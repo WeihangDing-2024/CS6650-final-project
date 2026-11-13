@@ -1,4 +1,8 @@
-.PHONY: up down reset ps logs psql redis-cli
+.PHONY: up down reset ps logs psql redis-cli seed
+
+PYTHON ?= python3
+SKUS   ?= 1
+STOCK  ?= 1000
 
 ## start all infrastructure (detached) and wait for health checks
 up:
@@ -23,3 +27,7 @@ psql:
 
 redis-cli:
 	docker compose exec redis redis-cli
+
+## reset Redis / Postgres / RabbitMQ to a fresh experiment start (make seed SKUS=1 STOCK=1000)
+seed:
+	$(PYTHON) scripts/seed.py --skus $(SKUS) --stock $(STOCK)
