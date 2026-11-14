@@ -3,22 +3,31 @@
 package inventory
 
 import (
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 )
 
 // Error codes shared with the callers (design_docs/inventory-api.md).
 const (
-	CodeInvalidRequest = "INVALID_REQUEST"
+	CodeInvalidRequest   = "INVALID_REQUEST"
+	CodeSKUNotFound      = "SKU_NOT_FOUND"
+	CodeSoldOut          = "SOLD_OUT"
+	CodeLimitExceeded    = "LIMIT_EXCEEDED"
+	CodeRedisUnavailable = "REDIS_UNAVAILABLE"
 )
 
-// Service holds everything Inventory depends on.
-// Empty for now; step 3 adds the Redis client, step 4 the RabbitMQ publisher.
-type Service struct{}
+// Service holds everything Inventory depends on. It is created once at
+// startup and shared by all requests.
+// Step 4 adds the RabbitMQ publisher.
+type Service struct {
+	rdb *redis.Client
+}
 
-func New() *Service {
-	return &Service{}
+func New(rdb *redis.Client) *Service {
+	return &Service{rdb: rdb}
 }
 
 // Routes registers Inventory's endpoints on r.
@@ -47,19 +56,47 @@ func fail(c *gin.Context, status int, code, msg string) {
 }
 
 // reserve handles POST /reservations.
-// Step 2: validates the body. Deducting stock (step 3) and publishing to
-// RabbitMQ (step 4) are not done yet, so a valid request still gets a fake 201.
 func (s *Service) reserve(c *gin.Context) {
+	// 1. Validate. Fails on malformed JSON, a missing/empty field, or a non-UUID order_id.
 	var req reserveRequest
-	// Fails on malformed JSON, a missing/empty field, or a non-UUID order_id.
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 		return
 	}
 
-	// TODO step 3: run reserve.lua. TODO step 4: publish OrderReserved.
-	c.JSON(http.StatusCreated, gin.H{
-		"order_id": req.OrderID,
-		"status":   "reserved",
-	})
+	// 2. Deduct stock in Redis (atomic Lua script).
+	result, status, err := s.reserveStock(c.Request.Context(), req)
+	if err != nil {
+		log.Printf("reserve.lua failed: order_id=%s err=%v", req.OrderID, err)
+		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "redis unavailable, retry with the same order_id")
+		return
+	}
+
+	switch result {
+	case resultSKUNotFound:
+		fail(c, http.StatusNotFound, CodeSKUNotFound, "sku "+req.SKUID+" does not exist")
+		return
+	case resultSoldOut:
+		fail(c, http.StatusConflict, CodeSoldOut, "sku "+req.SKUID+" is sold out")
+		return
+	case resultLimitExceeded:
+		fail(c, http.StatusConflict, CodeLimitExceeded, "user "+req.UserID+" already bought sku "+req.SKUID)
+		return
+	case resultOK, resultAlreadyReserved:
+		// Continue below.
+	default:
+		log.Printf("reserve.lua returned unknown result %q: order_id=%s", result, req.OrderID)
+		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "unexpected reply from redis")
+		return
+	}
+
+	// 3. TODO step 4: publish OrderReserved to RabbitMQ and wait for the confirm,
+	//    both for OK and ALREADY_RESERVED (we can't know if an earlier publish worked).
+
+	// 4. 201 when this call deducted the stock, 200 when an earlier call did.
+	code := http.StatusCreated
+	if result == resultAlreadyReserved {
+		code = http.StatusOK
+	}
+	c.JSON(code, gin.H{"order_id": req.OrderID, "status": status})
 }
