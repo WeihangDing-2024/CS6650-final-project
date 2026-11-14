@@ -19,7 +19,15 @@
 
 ## 全局
 
-（暂无）
+### G1 三个 Go 服务统一用 gin 作为 Web 框架
+- 状态：已定
+- 日期：2026-11-13
+- 决策：Order API、Inventory、Worker 的 HTTP 部分都用 gin（`github.com/gin-gonic/gin`），版本统一为 v1.12.0。Go 模块名统一为 `flashsale`，Go 版本统一为 1.27.1。
+- 原因：
+  - A 的服务模板（`internal/platform`）是基于 gin 写的：`platform.New()` 返回的路由器就是 gin。各服务都用 gin，才能直接套用这个模板，拿到 `/healthz`、`/metrics`、request id 和统一日志。
+  - 如果某个服务改用 Go 标准库 `net/http`，处理函数的写法不一样（标准库是 `func(w, r)`，gin 是 `func(c *gin.Context)`），等到套模板时所有处理函数都要重写。
+  - gin 自带 JSON 请求体解析和校验（`ShouldBindJSON`）、JSON 返回（`c.JSON`）以及中间件机制，代码更短。
+- 影响：所有服务的 `go.mod` 依赖版本以 v1.12.0 为准，合并分支时 `go.mod` 冲突就用 `go mod tidy` 解决。Inventory 在模板合进 main 之前先自己 `gin.New()`，合进去之后只需要改 `cmd/inventory/main.go`。
 
 ---
 
