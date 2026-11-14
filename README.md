@@ -20,12 +20,12 @@ make reset     # stop and wipe volumes (re-runs schema + queue definitions)
 | Redis | `localhost:6379` | none |
 | RabbitMQ AMQP | `amqp://guest:guest@localhost:5672/` | guest / guest |
 | RabbitMQ UI | http://localhost:15672 | guest / guest |
-| Postgres | `postgres://postgres:postgres@localhost:5432/orders` | postgres / postgres |
+| Postgres | `postgres://postgres:postgres@localhost:5432/orders` (port is `POSTGRES_PORT` if set, e.g. `POSTGRES_PORT=5433 make up`) | postgres / postgres |
 | Prometheus | http://localhost:9090 | none |
 | Grafana | http://localhost:3000 | anonymous admin (admin / admin) |
 | Order API | `localhost:8081` | none |
 | Inventory | `localhost:8082` | week 2 |
-| Worker | `localhost:8083` (metrics only) | week 2 |
+| Worker | `localhost:8083` (healthz + metrics only) | none |
 
 ## Layout
 
@@ -38,10 +38,12 @@ infra/
   postgres/init.sql       schema (tables and reasons: design_docs/postgres-schema.md)
   prometheus/             scrape config
   grafana/provisioning    datasource + dashboard provider
-cmd/<service>/            Go services (cmd/order-api so far)
+cmd/<service>/            Go services (order-api, inventory, worker)
 internal/platform/        shared service template (owner A) -- see its README
 internal/orderapi/        Order API (owner A): handlers, Inventory client, and its Redis access in
                           store.go (read-only order status)
+internal/worker/          Worker (owner C): message parsing, Postgres + Redis writes, RabbitMQ consumer
+scripts/publish_test.py   pretends to be Inventory: publishes OrderReserved and checks the Worker confirmed it
 design_docs/              design docs, by owner: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A)
 ```
 
