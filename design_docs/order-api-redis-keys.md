@@ -16,6 +16,22 @@ Of B's keys, the Order API only **reads** one field: `HGET order:{order_id} stat
 whether a retry must call Inventory again, to check the status after a timeout, and for
 `GET /orders/{id}`. It never writes `stock:`, `buyers:` or `order:`.
 
+**What happens after `IDEM_TTL` (24h):** the record is deleted, so a request with the same key is
+treated as new and gets a new order_id. That is long after the sale, and the 1-per-user limit in
+Inventory still rejects a second purchase, so it cannot create a duplicate order.
+
+### `ratelimit:{unix_second}` — a fixed one-second window
+
+Each request does `INCR ratelimit:<current second>` and is admitted while the count is at most
+`RATE_LIMIT_RPS`; the next second starts a new key at 0. All Order API instances share the key,
+so the limit is for the whole cluster. Two known inaccuracies, which matter when measuring the
+local-vs-distributed experiment:
+
+- **Window edges:** up to `RATE_LIMIT_RPS` can pass at the end of one second and again at the start
+  of the next, so a short burst of up to 2× the limit can get through around the boundary.
+- **Clock skew:** each instance picks "the current second" from its own clock. If the clocks differ,
+  instances count into different keys for a moment, and the cluster total drifts slightly.
+
 ### Fields of `idem:{user_id}:{idempotency_key}`
 
 | Field | Example | Meaning |

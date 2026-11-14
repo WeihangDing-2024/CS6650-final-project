@@ -28,7 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// RequestIDHeader is propagated across every service hop, so one fan's
+// RequestIDHeader is propagated across every service hop, so one client's
 // request can be followed through Order API -> Inventory -> Worker logs.
 const RequestIDHeader = "X-Request-ID"
 

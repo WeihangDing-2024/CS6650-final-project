@@ -10,14 +10,13 @@ servers:
 paths:
   /orders:
     post:
-      summary: Buy one ticket (quantity 1, limit 1 per user per sku)
+      summary: Buy one item (quantity 1, limit 1 per user per sku)
       parameters:
         - name: Idempotency-Key
           in: header
           required: true
           description: One key per purchase attempt; reuse it on every retry of that attempt.
           schema: { type: string, pattern: '^[A-Za-z0-9_-]{8,64}$' }
-        - $ref: '#/components/parameters/RequestID'
       requestBody:
         required: true
         content:
@@ -69,13 +68,6 @@ paths:
       responses:
         '200': { description: text exposition format }
 components:
-  parameters:
-    RequestID:
-      name: X-Request-ID
-      in: header
-      required: false
-      description: Forwarded to downstream services and logs; generated if absent.
-      schema: { type: string }
   schemas:
     CreateOrderRequest:
       type: object

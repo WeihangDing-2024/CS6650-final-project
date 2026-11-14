@@ -1,6 +1,6 @@
 # Order API (owner: A)
 
-The only service fans call directly. It calls Inventory: [inventory-api.md](inventory-api.md).
+The only service clients call directly. It calls Inventory: [inventory-api.md](inventory-api.md).
 Redis keys: B's in [redis-keys.md](redis-keys.md), A's own in [order-api-redis-keys.md](order-api-redis-keys.md).
 Machine-readable version: [order-api.openapi.yaml](order-api.openapi.yaml). Code: `internal/orderapi`.
 
@@ -20,12 +20,16 @@ Every request goes through four steps, in order (the "Order API" lane of the Luc
 | Where | Name | Required | Rule |
 |---|---|---|---|
 | header | `Idempotency-Key` | yes | 8–64 chars of `[A-Za-z0-9_-]`; a UUID works. **One key per purchase attempt — reuse it on every retry of that attempt** |
-| header | `X-Request-ID` | no | Generated if missing; forwarded to Inventory and echoed back |
 | body | `sku_id` | yes | 1–64 chars of `[A-Za-z0-9_-]` |
 | body | `user_id` | yes | same |
 
 Quantity is always 1 and the limit is 1 per user per sku (same assumption as redis-keys.md).
 IDs may not contain `:` because they become part of Redis keys, where `:` is the separator.
+
+**The Idempotency-Key is not the order_id.** The client makes the key, one per purchase attempt.
+The Order API makes the order_id (UUIDv7) the first time it sees a key and binds the two, so every
+retry with that key gets the same order_id. Clients never choose order_ids, so they can't pick one
+that collides with someone else's order.
 
 ```http
 POST /orders
@@ -81,8 +85,12 @@ deducted instead of deducting again — so a retry never buys twice.
 Why `reserved` still calls Inventory instead of answering 202: `reserved` only says the stock
 was taken, not that the MQ message went out (the last attempt may have been `MQ_TIMEOUT`).
 On the repeat call Inventory answers 200 and re-publishes; the Worker dedupes on order_id.
-The cost is duplicate messages on retries; the gain is that every order a fan saw succeed
+The cost is duplicate messages on retries; the gain is that every order a client was told succeeded
 is guaranteed to be on the MQ.
+
+Why a replay of a `confirmed` order still answers 202 and not 200: strictly, 200 would fit once the
+row is in Postgres. Every success is 202 so clients handle one success code; the `status` field in
+the body says whether the order is `reserved` or `confirmed`.
 
 ## When Inventory times out (the Lucidchart's "if it's timed out not fail…")
 

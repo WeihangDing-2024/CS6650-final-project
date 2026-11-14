@@ -25,7 +25,7 @@ type fakeInventory struct {
 	rdb      *redis.Client
 	stock    int
 	buyers   map[string]bool
-	reserved map[string]bool // order_ids holding a ticket
+	reserved map[string]bool // order_ids holding a unit of stock
 	calls    int
 	deducted int // how many times stock was actually taken
 	// next-call mode: "" normal | "down" (no answer, nothing done) |
