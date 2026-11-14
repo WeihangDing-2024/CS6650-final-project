@@ -1,0 +1,102 @@
+// Package inventory holds the Inventory service's business logic.
+// API contract: design_docs/inventory-api.md. Redis keys: design_docs/redis-keys.md.
+package inventory
+
+import (
+	"log"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
+)
+
+// Error codes shared with the callers (design_docs/inventory-api.md).
+const (
+	CodeInvalidRequest   = "INVALID_REQUEST"
+	CodeSKUNotFound      = "SKU_NOT_FOUND"
+	CodeSoldOut          = "SOLD_OUT"
+	CodeLimitExceeded    = "LIMIT_EXCEEDED"
+	CodeRedisUnavailable = "REDIS_UNAVAILABLE"
+)
+
+// Service holds everything Inventory depends on. It is created once at
+// startup and shared by all requests.
+// Step 4 adds the RabbitMQ publisher.
+type Service struct {
+	rdb *redis.Client
+}
+
+func New(rdb *redis.Client) *Service {
+	return &Service{rdb: rdb}
+}
+
+// Routes registers Inventory's endpoints on r.
+func (s *Service) Routes(r gin.IRouter) {
+	r.POST("/reservations", s.reserve)
+}
+
+// reserveRequest is the body of POST /reservations.
+// The binding tags are checked by ShouldBindJSON:
+//   - required: the field must be present and non-empty
+//   - uuid:     order_id must be a UUID (Order API generates it)
+type reserveRequest struct {
+	OrderID string `json:"order_id" binding:"required,uuid"`
+	UserID  string `json:"user_id"  binding:"required"`
+	SKUID   string `json:"sku_id"   binding:"required"`
+}
+
+// errorBody is the JSON returned with every 4xx/5xx.
+type errorBody struct {
+	ErrorCode string `json:"error_code"`
+	Message   string `json:"message"`
+}
+
+func fail(c *gin.Context, status int, code, msg string) {
+	c.JSON(status, errorBody{ErrorCode: code, Message: msg})
+}
+
+// reserve handles POST /reservations.
+func (s *Service) reserve(c *gin.Context) {
+	// 1. Validate. Fails on malformed JSON, a missing/empty field, or a non-UUID order_id.
+	var req reserveRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+
+	// 2. Deduct stock in Redis (atomic Lua script).
+	result, status, err := s.reserveStock(c.Request.Context(), req)
+	if err != nil {
+		log.Printf("reserve.lua failed: order_id=%s err=%v", req.OrderID, err)
+		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "redis unavailable, retry with the same order_id")
+		return
+	}
+
+	switch result {
+	case resultSKUNotFound:
+		fail(c, http.StatusNotFound, CodeSKUNotFound, "sku "+req.SKUID+" does not exist")
+		return
+	case resultSoldOut:
+		fail(c, http.StatusConflict, CodeSoldOut, "sku "+req.SKUID+" is sold out")
+		return
+	case resultLimitExceeded:
+		fail(c, http.StatusConflict, CodeLimitExceeded, "user "+req.UserID+" already bought sku "+req.SKUID)
+		return
+	case resultOK, resultAlreadyReserved:
+		// Continue below.
+	default:
+		log.Printf("reserve.lua returned unknown result %q: order_id=%s", result, req.OrderID)
+		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "unexpected reply from redis")
+		return
+	}
+
+	// 3. TODO step 4: publish OrderReserved to RabbitMQ and wait for the confirm,
+	//    both for OK and ALREADY_RESERVED (we can't know if an earlier publish worked).
+
+	// 4. 201 when this call deducted the stock, 200 when an earlier call did.
+	code := http.StatusCreated
+	if result == resultAlreadyReserved {
+		code = http.StatusOK
+	}
+	c.JSON(code, gin.H{"order_id": req.OrderID, "status": status})
+}
