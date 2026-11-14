@@ -4,6 +4,13 @@ The only service clients call directly. It calls Inventory: [inventory-api.md](i
 Redis keys: B's in [redis-keys.md](redis-keys.md), A's own in [order-api-redis-keys.md](order-api-redis-keys.md).
 Machine-readable version: [order-api.openapi.yaml](order-api.openapi.yaml). Code: `internal/orderapi`.
 
+## Status
+
+| Part | State |
+|---|---|
+| `POST /orders` → `POST /reservations`, `GET /orders/{order_id}`, `/healthz`, `/metrics` (RED) | Implemented (week 1) |
+| Idempotency (`Idempotency-Key`, 422, retry rules), rate limiting (429, `RATE_LIMIT_*`), `orders_total` | Defined in this doc, implemented in the week of 11/16 (distributed rate limiting: 11/23) |
+
 Every request goes through four steps, in order (the "Order API" lane of the Lucidchart):
 
 1. **Validate** → 400

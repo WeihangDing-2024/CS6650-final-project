@@ -5,19 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 
 	"flashsale/internal/platform"
 )
 
-// Inventory error codes (design_docs/inventory-api.md).
+// Inventory error codes the Order API acts on (design_docs/inventory-api.md).
+// Its 503 codes (MQ_UNAVAILABLE, MQ_TIMEOUT, REDIS_UNAVAILABLE) all get the
+// same answer, so they are not listed.
 const (
-	CodeSoldOut          = "SOLD_OUT"          // 409
-	CodeLimitExceeded    = "LIMIT_EXCEEDED"    // 409
-	CodeSKUNotFound      = "SKU_NOT_FOUND"     // 404
-	CodeMQUnavailable    = "MQ_UNAVAILABLE"    // 503, rolled back
-	CodeMQTimeout        = "MQ_TIMEOUT"        // 503, NOT rolled back
-	CodeRedisUnavailable = "REDIS_UNAVAILABLE" // 503
+	CodeSoldOut       = "SOLD_OUT"       // 409
+	CodeLimitExceeded = "LIMIT_EXCEEDED" // 409
+	CodeSKUNotFound   = "SKU_NOT_FOUND"  // 404
 )
 
 // ReserveRequest is the body of POST /reservations.
@@ -62,7 +62,12 @@ func (h *HTTPInventory) Reserve(ctx context.Context, req ReserveRequest, request
 	if err != nil {
 		return ReserveReply{}, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Read whatever is left before closing, so the connection goes back
+		// to the pool instead of being thrown away.
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}()
 
 	var out struct {
 		Status    string `json:"status"`
