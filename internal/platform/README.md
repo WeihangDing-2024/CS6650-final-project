@@ -1,0 +1,47 @@
+# Service template (owner: A)
+
+Every Go service (`order-api`, `inventory`, `worker`) starts from
+`platform.New(name)`. You get, for free:
+
+| What | Details |
+|------|---------|
+| `GET /healthz` | `{"status":"ok","service":"<name>"}` — point the ALB / ECS health check here |
+| `GET /metrics` | Prometheus. `http_requests_total{service,method,endpoint,status}`, `http_request_duration_seconds{service,method,endpoint}` (histogram → p50/p99), `http_requests_in_flight{service}` |
+| Request ID | Reads `X-Request-ID` or creates a UUID, echoes it back. Get it with `platform.RequestID(c)` and **forward it on every outgoing call / MQ message** so one request can be traced across services |
+| JSON logs | `slog` JSON to stdout, one `"msg":"request"` line per request with `request_id`, `endpoint`, `status`, `latency_ms` |
+| Graceful shutdown | SIGTERM (ECS scale-in) stops accepting, waits up to 10 s for in-flight requests |
+| Config helpers | `platform.Env`, `EnvInt`, `EnvDuration` with defaults |
+
+## New service in 4 steps
+
+```go
+// cmd/inventory/main.go
+package main
+
+import (
+	"github.com/gin-gonic/gin"
+	"flashsale/internal/platform"
+)
+
+func main() {
+	srv := platform.New("inventory")           // 1. name = "service" label in metrics/logs
+	if srv.Port == "8080" { srv.Port = "8082" } // 2. project port (PORT env overrides)
+	srv.Router.POST("/reservations", func(c *gin.Context) { // 3. your routes
+		c.JSON(200, gin.H{"request_id": platform.RequestID(c)})
+	})
+	srv.Run()                                   // 4. blocks until SIGTERM
+}
+```
+
+Then copy `cmd/order-api/Dockerfile`, change the `./cmd/order-api` path and
+the `EXPOSE` port, and add the service to `docker-compose.yml`.
+
+For a service with no HTTP API (the worker), still call `platform.New` and
+`Run` so it serves `/healthz` and `/metrics` on 8083; run the consumer loop in
+a goroutine before `srv.Run()`.
+
+## Redis
+
+Use `internal/redisstore` for every Redis access — key names and Lua scripts
+live there. See `design_docs/redis-keys.md` (B's keys) and
+`design_docs/order-api-redis-keys.md` (A's keys).

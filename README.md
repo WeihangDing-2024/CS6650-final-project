@@ -23,7 +23,7 @@ make reset     # stop and wipe volumes (re-runs schema + queue definitions)
 | Postgres | `postgres://postgres:postgres@localhost:5432/orders` | postgres / postgres |
 | Prometheus | http://localhost:9090 | none |
 | Grafana | http://localhost:3000 | anonymous admin (admin / admin) |
-| Order API | `localhost:8081` | week 2 |
+| Order API | `localhost:8081` | none |
 | Inventory | `localhost:8082` | week 2 |
 | Worker | `localhost:8083` (metrics only) | week 2 |
 
@@ -38,7 +38,11 @@ infra/
   postgres/init.sql       schema v0
   prometheus/             scrape config
   grafana/provisioning    datasource + dashboard provider
-cmd/<service>/            Go services (added in week 2, shared template owned by A)
+cmd/<service>/            Go services (cmd/order-api so far)
+internal/platform/        shared service template (owner A) -- see its README
+internal/redisstore/      Order API's Redis access: idem / ratelimit keys, claim.lua, read-only order status
+internal/orderapi/        Order API handlers (owner A)
+design_docs/              contracts: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A)
 ```
 
 ## Ownership
