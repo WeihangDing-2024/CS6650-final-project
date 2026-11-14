@@ -25,7 +25,6 @@ import (
 
 	"flashsale/internal/orderapi"
 	"flashsale/internal/platform"
-	"flashsale/internal/redisstore"
 )
 
 func main() {
@@ -43,7 +42,7 @@ func main() {
 	// Connections kept open and reused; too few and requests queue under load.
 	redisOpts.PoolSize = platform.EnvInt("REDIS_POOL_SIZE", 100)
 	rdb := redis.NewClient(redisOpts)
-	store := redisstore.New(rdb)
+	store := orderapi.NewStore(rdb)
 
 	// Warm-up: connect and load claim.lua before the first request. A cold
 	// first request took 357 ms locally, over the 200 ms Redis timeout.

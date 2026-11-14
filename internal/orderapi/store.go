@@ -1,9 +1,9 @@
-// Package redisstore holds the Order API's Redis access: its own keys
-// (idem:, ratelimit:) and a read-only view of Inventory's order: key.
+// store.go: the Order API's Redis access -- its own keys (idem:, ratelimit:)
+// and a read-only view of Inventory's order: key.
 //
 //   - A's keys:  design_docs/order-api-redis-keys.md
 //   - B's keys (stock:, buyers:, order:): design_docs/redis-keys.md
-package redisstore
+package orderapi
 
 import (
 	"context"
@@ -48,7 +48,8 @@ var claimScript = redis.NewScript(claimSrc)
 
 type Store struct{ RDB *redis.Client }
 
-func New(rdb *redis.Client) *Store { return &Store{RDB: rdb} }
+// NewStore wraps a Redis client.
+func NewStore(rdb *redis.Client) *Store { return &Store{RDB: rdb} }
 
 // Warmup opens a connection and loads claim.lua into Redis' script cache.
 // Without it the first request pays for a new TCP connection plus an

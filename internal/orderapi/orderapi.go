@@ -19,7 +19,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"flashsale/internal/platform"
-	rs "flashsale/internal/redisstore"
 )
 
 // IdempotencyKeyHeader is required on POST /orders.
@@ -44,12 +43,12 @@ type Config struct {
 
 type Handler struct {
 	cfg     Config
-	store   *rs.Store
+	store   *Store
 	inv     Inventory
 	limiter Limiter
 }
 
-func New(cfg Config, store *rs.Store, inv Inventory, limiter Limiter) *Handler {
+func New(cfg Config, store *Store, inv Inventory, limiter Limiter) *Handler {
 	return &Handler{cfg: cfg, store: store, inv: inv, limiter: limiter}
 }
 
@@ -135,7 +134,7 @@ func (h *Handler) createOrder(c *gin.Context) {
 			h.redisUnavailable(c, err)
 			return
 		}
-		if st == rs.StatusConfirmed {
+		if st == StatusConfirmed {
 			h.accepted(c, orderID, req, st, "replayed")
 			return
 		}
@@ -161,7 +160,7 @@ func (h *Handler) createOrder(c *gin.Context) {
 		if !claim.IsNew {
 			outcome = "replayed"
 		}
-		h.accepted(c, orderID, req, rs.Status(reply.Status), outcome)
+		h.accepted(c, orderID, req, Status(reply.Status), outcome)
 
 	case reply.ErrorCode == CodeSoldOut || reply.ErrorCode == CodeLimitExceeded || reply.ErrorCode == CodeSKUNotFound:
 		// Final: remember it so a retry is answered without Inventory.
@@ -192,7 +191,7 @@ func (h *Handler) createOrder(c *gin.Context) {
 func (h *Handler) inventoryUnknown(c *gin.Context, orderID string, req createOrderRequest, cause error) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), h.cfg.RedisTimeout)
 	defer cancel()
-	if st, err := h.store.OrderStatus(rctx, orderID); err == nil && st == rs.StatusConfirmed {
+	if st, err := h.store.OrderStatus(rctx, orderID); err == nil && st == StatusConfirmed {
 		h.accepted(c, orderID, req, st, "reserved") // done; only the reply was lost
 		return
 	}
@@ -223,7 +222,7 @@ func (h *Handler) getOrder(c *gin.Context) {
 		h.fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "order store unavailable", id, "")
 		return
 	}
-	if st == rs.StatusNone {
+	if st == StatusNone {
 		h.fail(c, http.StatusNotFound, CodeOrderNotFound, "no such order", id, "")
 		return
 	}
@@ -232,9 +231,9 @@ func (h *Handler) getOrder(c *gin.Context) {
 
 // ---- responses ---------------------------------------------------------------
 
-func (h *Handler) accepted(c *gin.Context, orderID string, req createOrderRequest, st rs.Status, outcome string) {
-	if st == rs.StatusNone {
-		st = rs.StatusReserved
+func (h *Handler) accepted(c *gin.Context, orderID string, req createOrderRequest, st Status, outcome string) {
+	if st == StatusNone {
+		st = StatusReserved
 	}
 	ordersTotal.WithLabelValues(outcome).Inc()
 	c.JSON(http.StatusAccepted, gin.H{

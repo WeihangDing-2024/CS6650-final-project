@@ -1,4 +1,4 @@
-package redisstore
+package orderapi
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	return New(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
+	return NewStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
 }
 
 func TestClaimKey(t *testing.T) {

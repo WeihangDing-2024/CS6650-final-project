@@ -42,6 +42,6 @@ a goroutine before `srv.Run()`.
 
 ## Redis
 
-Use `internal/redisstore` for every Redis access — key names and Lua scripts
-live there. See `design_docs/redis-keys.md` (B's keys) and
-`design_docs/order-api-redis-keys.md` (A's keys).
+The template does not touch Redis. Each service keeps its own Redis code:
+the Order API's is in `internal/orderapi/store.go`. Key layout:
+`design_docs/redis-keys.md` (B's keys) and `design_docs/order-api-redis-keys.md` (A's keys).

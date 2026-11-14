@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
-
-	rs "flashsale/internal/redisstore"
 )
 
 // Limiter decides whether one more request may enter. Switchable so the
@@ -24,7 +22,7 @@ type Limiter interface {
 
 // NewLimiter builds the limiter for mode. rps/burst mean "per instance" for
 // local and "for the whole cluster" for redis.
-func NewLimiter(mode string, rps float64, burst int, store *rs.Store) (Limiter, error) {
+func NewLimiter(mode string, rps float64, burst int, store *Store) (Limiter, error) {
 	switch mode {
 	case "", "local":
 		return &localLimiter{rate.NewLimiter(rate.Limit(rps), burst)}, nil
@@ -47,7 +45,7 @@ func (l *localLimiter) Mode() string               { return "local" }
 // Exact cluster-wide total, at the price of one extra Redis round trip per
 // request and load on the same Redis that holds the stock.
 type redisLimiter struct {
-	store     *rs.Store
+	store     *Store
 	perSecond int64
 }
 
@@ -55,7 +53,7 @@ func (l *redisLimiter) Mode() string { return "redis" }
 
 func (l *redisLimiter) Allow(ctx context.Context) bool {
 	sec := time.Now().Unix()
-	n, err := l.store.IncrWindow(ctx, rs.RateKey(strconv.FormatInt(sec, 10)), 2*time.Second)
+	n, err := l.store.IncrWindow(ctx, RateKey(strconv.FormatInt(sec, 10)), 2*time.Second)
 	if err != nil {
 		// Fail open: if Redis is down the idempotency check right after this
 		// fails too and returns 503, so letting the request through costs nothing.

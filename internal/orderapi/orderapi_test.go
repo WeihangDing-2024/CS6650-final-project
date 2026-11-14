@@ -14,7 +14,6 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"flashsale/internal/platform"
-	rs "flashsale/internal/redisstore"
 )
 
 // fakeInventory answers like POST /reservations (design_docs/inventory-api.md)
@@ -39,8 +38,8 @@ func newFakeInventory(rdb *redis.Client, stock int) *fakeInventory {
 	return &fakeInventory{rdb: rdb, stock: stock, buyers: map[string]bool{}, reserved: map[string]bool{}}
 }
 
-func (f *fakeInventory) setStatus(id string, st rs.Status) {
-	f.rdb.HSet(context.Background(), rs.OrderKey(id), "status", string(st))
+func (f *fakeInventory) setStatus(id string, st Status) {
+	f.rdb.HSet(context.Background(), OrderKey(id), "status", string(st))
 }
 
 func (f *fakeInventory) Reserve(_ context.Context, r ReserveRequest, _ string) (ReserveReply, error) {
@@ -65,7 +64,7 @@ func (f *fakeInventory) Reserve(_ context.Context, r ReserveRequest, _ string) (
 		f.deducted++
 		f.buyers[r.UserID] = true
 		f.reserved[r.OrderID] = true
-		f.setStatus(r.OrderID, rs.StatusReserved)
+		f.setStatus(r.OrderID, StatusReserved)
 	}
 
 	switch mode {
@@ -74,7 +73,7 @@ func (f *fakeInventory) Reserve(_ context.Context, r ReserveRequest, _ string) (
 			f.stock++
 			delete(f.buyers, r.UserID)
 			delete(f.reserved, r.OrderID)
-			f.setStatus(r.OrderID, rs.StatusReleased)
+			f.setStatus(r.OrderID, StatusReleased)
 		}
 		return ReserveReply{HTTPStatus: 503, ErrorCode: CodeMQUnavailable}, nil
 	case "mq_timeout":
@@ -82,18 +81,18 @@ func (f *fakeInventory) Reserve(_ context.Context, r ReserveRequest, _ string) (
 	case "lost_reply":
 		return ReserveReply{}, errors.New("timeout")
 	case "lost_reply_confirmed":
-		f.setStatus(r.OrderID, rs.StatusConfirmed)
+		f.setStatus(r.OrderID, StatusConfirmed)
 		return ReserveReply{}, errors.New("timeout")
 	}
 	if already {
-		return ReserveReply{HTTPStatus: 200, Status: string(rs.StatusReserved)}, nil
+		return ReserveReply{HTTPStatus: 200, Status: string(StatusReserved)}, nil
 	}
-	return ReserveReply{HTTPStatus: 201, Status: string(rs.StatusReserved)}, nil
+	return ReserveReply{HTTPStatus: 201, Status: string(StatusReserved)}, nil
 }
 
 type env struct {
 	mr    *miniredis.Miniredis
-	store *rs.Store
+	store *Store
 	inv   *fakeInventory
 	srv   *platform.Server
 }
@@ -101,7 +100,7 @@ type env struct {
 func setup(t *testing.T, stock int) *env {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
-	e := &env{mr: mr, store: rs.New(rdb), inv: newFakeInventory(rdb, stock)}
+	e := &env{mr: mr, store: NewStore(rdb), inv: newFakeInventory(rdb, stock)}
 	e.mount(offLimiter{})
 	return e
 }
@@ -170,7 +169,7 @@ func TestHappyPathAndReplay(t *testing.T) {
 		t.Fatalf("replay while reserved: %d %v calls=%d", r2.code, r2.body, e.inv.calls)
 	}
 	// Once confirmed, a retry is answered from Redis alone.
-	e.inv.setStatus(id, rs.StatusConfirmed)
+	e.inv.setStatus(id, StatusConfirmed)
 	r3 := e.post("key-00000001", alice)
 	if r3.code != 202 || r3.body["status"] != "confirmed" || e.inv.calls != 2 {
 		t.Fatalf("replay when confirmed: %d %v calls=%d", r3.code, r3.body, e.inv.calls)
