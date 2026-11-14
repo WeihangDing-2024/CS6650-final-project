@@ -1,0 +1,19 @@
+# Keep the Docker build context to what `go build` needs (go.mod, go.sum,
+# cmd/, internal/). Anything else only slows the build and breaks the cache.
+.git
+.gitignore
+.dockerignore
+.claude/
+.idea/
+.vscode/
+.DS_Store
+bin/
+results/
+*.log
+docs/
+design_docs/
+scripts/
+infra/
+docker-compose.yml
+Makefile
+README.md
