@@ -5,8 +5,10 @@
 //
 // Env vars:
 //
-//	PORT       HTTP port, default 8082
-//	REDIS_URL  default redis://localhost:6379/0 (same variable as scripts/seed.py)
+//	PORT                HTTP port, default 8082
+//	REDIS_URL           default redis://localhost:6379/0 (same variable as scripts/seed.py)
+//	RABBITMQ_URL        default amqp://guest:guest@localhost:5672/
+//	MQ_CONFIRM_TIMEOUT  how long to wait for RabbitMQ's confirm, default 1s
 //
 // TODO: once A's service template (internal/platform) is on main, replace the
 // gin setup below with platform.New("inventory") to get /healthz, /metrics,
@@ -29,6 +31,11 @@ import (
 func main() {
 	port := env("PORT", "8082")
 	redisURL := env("REDIS_URL", "redis://localhost:6379/0")
+	rabbitURL := env("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+	confirmTimeout, err := time.ParseDuration(env("MQ_CONFIRM_TIMEOUT", "1s"))
+	if err != nil {
+		log.Fatalf("bad MQ_CONFIRM_TIMEOUT: %v", err)
+	}
 
 	// Redis client. It holds a connection pool shared by all requests and
 	// reconnects on its own if Redis restarts.
@@ -46,11 +53,20 @@ func main() {
 	}
 	cancel()
 
+	// RabbitMQ publisher. Unlike the Redis client it does not reconnect yet,
+	// so without a connection the service is useless: exit and let the
+	// operator (or Docker) restart it.
+	pub, err := inventory.NewRabbitPublisher(rabbitURL, confirmTimeout)
+	if err != nil {
+		log.Fatalf("rabbitmq: %v", err)
+	}
+	defer pub.Close()
+
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery()) // request log line + turn panics into 500s
-	inventory.New(rdb).Routes(r)
+	inventory.New(rdb, pub).Routes(r)
 
-	log.Printf("inventory listening on :%s (redis %s)", port, opts.Addr)
+	log.Printf("inventory listening on :%s (redis %s, mq confirm timeout %s)", port, opts.Addr, confirmTimeout)
 	log.Fatal(r.Run(":" + port))
 }
 

@@ -1,7 +1,9 @@
 package inventory
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+
+	"flashsale/internal/messages"
 )
 
 const (
@@ -17,9 +21,25 @@ const (
 	order2 = "019a6f1e-2da5-74ce-b9b4-c84d614f6380"
 )
 
+// fakePublisher records what would have been published, and returns err.
+type fakePublisher struct {
+	err  error
+	sent []messages.OrderReserved
+}
+
+func (f *fakePublisher) PublishOrderReserved(_ context.Context, m messages.OrderReserved) error {
+	f.sent = append(f.sent, m)
+	return f.err
+}
+
 // setup starts an in-memory Redis (miniredis, it can also run Lua) seeded with
 // stock:sku-1 = stock, and a router with Inventory's routes on it.
+// Publishing always succeeds.
 func setup(t *testing.T, stock string) (*miniredis.Miniredis, *gin.Engine) {
+	return setupWithPub(t, stock, &fakePublisher{})
+}
+
+func setupWithPub(t *testing.T, stock string, pub Publisher) (*miniredis.Miniredis, *gin.Engine) {
 	t.Helper()
 	mr := miniredis.RunT(t) // stopped automatically when the test ends
 	if err := mr.Set(stockKey("sku-1"), stock); err != nil {
@@ -30,7 +50,7 @@ func setup(t *testing.T, stock string) (*miniredis.Miniredis, *gin.Engine) {
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	New(rdb).Routes(r)
+	New(rdb, pub).Routes(r)
 	return mr, r
 }
 
@@ -162,4 +182,76 @@ func TestReserveRedisDown(t *testing.T) {
 	mr, r := setup(t, "10")
 	mr.Close()
 	expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeRedisUnavailable)
+}
+
+func TestReservePublishesOrderReserved(t *testing.T) {
+	pub := &fakePublisher{}
+	mr, r := setupWithPub(t, "10", pub)
+
+	req := httptest.NewRequest(http.MethodPost, "/reservations", strings.NewReader(body(order1, "alice", "sku-1")))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(requestIDHeader, "req-123")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body)
+	}
+
+	if len(pub.sent) != 1 {
+		t.Fatalf("published %d messages, want 1", len(pub.sent))
+	}
+	got := pub.sent[0]
+	want := messages.OrderReserved{
+		OrderID: order1, SKUID: "sku-1", UserID: "alice", Quantity: 1, RequestID: "req-123",
+		ReservedAt: got.ReservedAt, // checked below
+	}
+	if got != want {
+		t.Errorf("message = %+v, want %+v", got, want)
+	}
+	if fmt.Sprint(got.ReservedAt) != mr.HGet(orderKey(order1), "reserved_at") {
+		t.Errorf("message reserved_at %d != redis reserved_at %s", got.ReservedAt, mr.HGet(orderKey(order1), "reserved_at"))
+	}
+}
+
+func TestReserveRetryRepublishesWithOriginalTime(t *testing.T) {
+	pub := &fakePublisher{}
+	_, r := setupWithPub(t, "10", pub)
+	post(t, r, body(order1, "alice", "sku-1"))
+	post(t, r, body(order1, "alice", "sku-1")) // retry: ALREADY_RESERVED
+
+	if len(pub.sent) != 2 {
+		t.Fatalf("published %d messages, want 2 (retry re-publishes)", len(pub.sent))
+	}
+	if pub.sent[0].ReservedAt != pub.sent[1].ReservedAt {
+		t.Errorf("re-publish reserved_at %d, want original %d", pub.sent[1].ReservedAt, pub.sent[0].ReservedAt)
+	}
+}
+
+func TestReserveRejectedDoesNotPublish(t *testing.T) {
+	pub := &fakePublisher{}
+	_, r := setupWithPub(t, "0", pub)
+	expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusConflict, CodeSoldOut)
+	if len(pub.sent) != 0 {
+		t.Errorf("published %d messages for a sold-out request, want 0", len(pub.sent))
+	}
+}
+
+func TestReserveMQUnavailable(t *testing.T) {
+	pub := &fakePublisher{err: fmt.Errorf("%w: connection closed", ErrMQUnavailable)}
+	_, r := setupWithPub(t, "10", pub)
+	expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeMQUnavailable)
+}
+
+func TestReserveMQTimeoutKeepsStock(t *testing.T) {
+	pub := &fakePublisher{err: fmt.Errorf("%w: context deadline exceeded", ErrMQTimeout)}
+	mr, r := setupWithPub(t, "10", pub)
+	expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeMQTimeout)
+
+	// The message may be queued, so the deduction must stay.
+	if got, _ := mr.Get(stockKey("sku-1")); got != "9" {
+		t.Errorf("stock = %s after MQ timeout, want 9 (no rollback)", got)
+	}
+	if got := mr.HGet(orderKey(order1), "status"); got != "reserved" {
+		t.Errorf("status = %q after MQ timeout, want reserved", got)
+	}
 }

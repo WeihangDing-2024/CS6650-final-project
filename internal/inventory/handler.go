@@ -3,11 +3,14 @@
 package inventory
 
 import (
+	"errors"
 	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+
+	"flashsale/internal/messages"
 )
 
 // Error codes shared with the callers (design_docs/inventory-api.md).
@@ -16,18 +19,23 @@ const (
 	CodeSKUNotFound      = "SKU_NOT_FOUND"
 	CodeSoldOut          = "SOLD_OUT"
 	CodeLimitExceeded    = "LIMIT_EXCEEDED"
+	CodeMQUnavailable    = "MQ_UNAVAILABLE"
+	CodeMQTimeout        = "MQ_TIMEOUT"
 	CodeRedisUnavailable = "REDIS_UNAVAILABLE"
 )
 
+// requestIDHeader carries the id that traces one request across services.
+const requestIDHeader = "X-Request-ID"
+
 // Service holds everything Inventory depends on. It is created once at
 // startup and shared by all requests.
-// Step 4 adds the RabbitMQ publisher.
 type Service struct {
 	rdb *redis.Client
+	pub Publisher
 }
 
-func New(rdb *redis.Client) *Service {
-	return &Service{rdb: rdb}
+func New(rdb *redis.Client, pub Publisher) *Service {
+	return &Service{rdb: rdb, pub: pub}
 }
 
 // Routes registers Inventory's endpoints on r.
@@ -57,6 +65,8 @@ func fail(c *gin.Context, status int, code, msg string) {
 
 // reserve handles POST /reservations.
 func (s *Service) reserve(c *gin.Context) {
+	ctx := c.Request.Context()
+
 	// 1. Validate. Fails on malformed JSON, a missing/empty field, or a non-UUID order_id.
 	var req reserveRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -65,14 +75,14 @@ func (s *Service) reserve(c *gin.Context) {
 	}
 
 	// 2. Deduct stock in Redis (atomic Lua script).
-	result, status, err := s.reserveStock(c.Request.Context(), req)
+	res, err := s.reserveStock(ctx, req)
 	if err != nil {
 		log.Printf("reserve.lua failed: order_id=%s err=%v", req.OrderID, err)
 		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "redis unavailable, retry with the same order_id")
 		return
 	}
 
-	switch result {
+	switch res.Result {
 	case resultSKUNotFound:
 		fail(c, http.StatusNotFound, CodeSKUNotFound, "sku "+req.SKUID+" does not exist")
 		return
@@ -85,18 +95,40 @@ func (s *Service) reserve(c *gin.Context) {
 	case resultOK, resultAlreadyReserved:
 		// Continue below.
 	default:
-		log.Printf("reserve.lua returned unknown result %q: order_id=%s", result, req.OrderID)
+		log.Printf("reserve.lua returned unknown result %q: order_id=%s", res.Result, req.OrderID)
 		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "unexpected reply from redis")
 		return
 	}
 
-	// 3. TODO step 4: publish OrderReserved to RabbitMQ and wait for the confirm,
-	//    both for OK and ALREADY_RESERVED (we can't know if an earlier publish worked).
+	// 3. Publish OrderReserved and wait for RabbitMQ's confirm.
+	//    Also on ALREADY_RESERVED: we can't know whether an earlier attempt's
+	//    publish worked, so publish again; the Worker dedupes on order_id.
+	msg := messages.OrderReserved{
+		OrderID:    req.OrderID,
+		SKUID:      req.SKUID,
+		UserID:     req.UserID,
+		Quantity:   1,
+		RequestID:  c.GetHeader(requestIDHeader),
+		ReservedAt: res.ReservedAt,
+	}
+	if err := s.pub.PublishOrderReserved(ctx, msg); err != nil {
+		log.Printf("publish OrderReserved failed: order_id=%s result=%s err=%v", req.OrderID, res.Result, err)
+		if errors.Is(err, ErrMQTimeout) {
+			// The message may be queued: keep the stock deducted.
+			fail(c, http.StatusServiceUnavailable, CodeMQTimeout, "no confirm from mq in time, retry with the same order_id")
+			return
+		}
+		// TODO step 5: when res.Result == OK, roll back the deduction here
+		// (conditional, see docs/weihang-notes.md #1). Until then the stock
+		// stays deducted, and a retry with the same order_id re-publishes.
+		fail(c, http.StatusServiceUnavailable, CodeMQUnavailable, "mq unavailable, retry with the same order_id")
+		return
+	}
 
 	// 4. 201 when this call deducted the stock, 200 when an earlier call did.
 	code := http.StatusCreated
-	if result == resultAlreadyReserved {
+	if res.Result == resultAlreadyReserved {
 		code = http.StatusOK
 	}
-	c.JSON(code, gin.H{"order_id": req.OrderID, "status": status})
+	c.JSON(code, gin.H{"order_id": req.OrderID, "status": res.Status})
 }
