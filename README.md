@@ -35,7 +35,7 @@ Makefile                  up / down / reset / psql / redis-cli
 infra/
   redis/redis.conf        persistence knobs for the Redis-crash experiment
   rabbitmq/               definitions.json = exchanges, queues (main / retry / DLQ)
-  postgres/init.sql       schema v0
+  postgres/init.sql       schema (tables and reasons: design_docs/postgres-schema.md)
   prometheus/             scrape config
   grafana/provisioning    datasource + dashboard provider
 cmd/<service>/            Go services (cmd/order-api so far)

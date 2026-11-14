@@ -2,8 +2,9 @@
 
 Run it with the load test stopped. Every run gives the same result (it resets, it does not add):
   1. RabbitMQ: purge order.reserved / .retry / .dlq
-  2. Postgres: truncate orders, processed_messages, idempotency_keys, inventory;
-               write the starting stock into inventory (for the DB-lock strategies)
+  2. Postgres: truncate orders, inventory, stock_baseline;
+               write the starting stock into stock_baseline (the record of what the run
+               started with) and into inventory (for the DB-lock strategies)
   3. Redis:    FLUSHDB, then write stock:{sku_id} for every sku
 
 sku ids are sku-1 .. sku-N. Key layout: design_docs/redis-keys.md
@@ -30,7 +31,7 @@ RABBITMQ_USER = os.getenv("RABBITMQ_USER", "guest")
 RABBITMQ_PASSWORD = os.getenv("RABBITMQ_PASSWORD", "guest")
 
 QUEUES = ["order.reserved", "order.reserved.retry", "order.reserved.dlq"]
-TABLES = ["orders", "processed_messages", "idempotency_keys", "inventory"]
+TABLES = ["orders", "inventory", "stock_baseline"]
 
 
 def sku_ids(n):
@@ -50,12 +51,11 @@ def purge_queues():
 def reset_postgres(skus, stock):
     with psycopg.connect(POSTGRES_DSN) as conn:  # one transaction, committed on exit
         conn.execute(f"TRUNCATE {', '.join(TABLES)}")
+        rows = [(s, stock) for s in skus]
         with conn.cursor() as cur:
-            cur.executemany(
-                "INSERT INTO inventory (sku_id, stock) VALUES (%s, %s)",
-                [(s, stock) for s in skus],
-            )
-    print(f"postgres: truncated {', '.join(TABLES)}; inventory = {len(skus)} sku x {stock}")
+            cur.executemany("INSERT INTO stock_baseline (sku_id, initial_stock) VALUES (%s, %s)", rows)
+            cur.executemany("INSERT INTO inventory (sku_id, stock) VALUES (%s, %s)", rows)
+    print(f"postgres: truncated {', '.join(TABLES)}; stock_baseline and inventory = {len(skus)} sku x {stock}")
 
 
 def reset_redis(skus, stock):
