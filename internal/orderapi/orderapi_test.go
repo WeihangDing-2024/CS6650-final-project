@@ -107,7 +107,7 @@ func setup(t *testing.T, stock int) *env {
 }
 
 func (e *env) mount(lim Limiter) {
-	e.srv = platform.New("order-api-test")
+	e.srv = platform.New("order-api-test", "0")
 	cfg := Config{RedisTimeout: 200 * time.Millisecond, InventoryTimeout: time.Second, IdemTTL: time.Hour}
 	New(cfg, e.store, e.inv, lim).Register(e.srv.Router)
 }

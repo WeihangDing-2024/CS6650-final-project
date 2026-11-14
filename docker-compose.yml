@@ -100,7 +100,7 @@ services:
     build: { context: ., dockerfile: cmd/order-api/Dockerfile }
     ports: ["8081:8081"]
     environment:
-      REDIS_ADDR: redis:6379
+      REDIS_URL: redis://redis:6379/0
       INVENTORY_URL: http://inventory:8082
     depends_on: { redis: { condition: service_healthy } }
   # inventory:

@@ -1,7 +1,7 @@
 # Service template (owner: A)
 
 Every Go service (`order-api`, `inventory`, `worker`) starts from
-`platform.New(name)`. You get, for free:
+`platform.New(name, defaultPort)`. You get, for free:
 
 | What | Details |
 |------|---------|
@@ -24,8 +24,8 @@ import (
 )
 
 func main() {
-	srv := platform.New("inventory")           // 1. name = "service" label in metrics/logs
-	if srv.Port == "8080" { srv.Port = "8082" } // 2. project port (PORT env overrides)
+	// 1. name = "service" label in metrics/logs; 2. default port (PORT env overrides)
+	srv := platform.New("inventory", "8082")
 	srv.Router.POST("/reservations", func(c *gin.Context) { // 3. your routes
 		c.JSON(200, gin.H{"request_id": platform.RequestID(c)})
 	})

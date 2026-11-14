@@ -42,7 +42,7 @@ cmd/<service>/            Go services (cmd/order-api so far)
 internal/platform/        shared service template (owner A) -- see its README
 internal/redisstore/      Order API's Redis access: idem / ratelimit keys, claim.lua, read-only order status
 internal/orderapi/        Order API handlers (owner A)
-design_docs/              contracts: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A)
+design_docs/              design docs, by owner: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A)
 ```
 
 ## Ownership

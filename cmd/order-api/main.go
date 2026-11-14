@@ -1,5 +1,18 @@
-// Order API (owner: A). Entry point: wires config, Redis and the Inventory
-// client into the shared service template.
+// Order API (owner: A) -- entry point.
+//
+// main() only assembles the service; the request handling lives in
+// internal/orderapi. Steps, in order:
+//
+//  1. Service      -- the shared template (healthz, metrics, request id, logs)
+//  2. Redis        -- connection pool, then warm-up
+//  3. Inventory    -- HTTP client that calls POST /reservations
+//  4. Order config -- timeouts and the idempotency TTL
+//  5. Rate limiter -- local / redis / off
+//  6. Wire and run
+//
+// Every setting is an environment variable with a default, so the same binary
+// runs on a laptop, in docker compose and on AWS (design-decisions.md, R1).
+// The full list is in design_docs/order-api.md, "Configuration".
 package main
 
 import (
@@ -16,46 +29,78 @@ import (
 )
 
 func main() {
-	srv := platform.New("order-api")
-	if srv.Port == "8080" {
-		srv.Port = "8081" // project convention: order-api 8081, inventory 8082, worker 8083
+	// ---- 1. Service ----------------------------------------------------------
+	// Name = the "service" label on every log line and metric.
+	// Port 8081 unless PORT is set (inventory 8082, worker 8083).
+	srv := platform.New("order-api", "8081")
+
+	// ---- 2. Redis --------------------------------------------------------------
+	// REDIS_URL uses the same name and format as scripts/seed.py.
+	redisOpts, err := redis.ParseURL(platform.Env("REDIS_URL", "redis://localhost:6379/0"))
+	if err != nil {
+		fail(srv, "bad REDIS_URL", err)
 	}
+	// Connections kept open and reused; too few and requests queue under load.
+	redisOpts.PoolSize = platform.EnvInt("REDIS_POOL_SIZE", 100)
+	rdb := redis.NewClient(redisOpts)
+	store := redisstore.New(rdb)
 
-	rdb := redis.NewClient(&redis.Options{
-		Addr:     platform.Env("REDIS_ADDR", "localhost:6379"),
-		PoolSize: platform.EnvInt("REDIS_POOL_SIZE", 100),
-	})
+	// Warm-up: connect and load claim.lua before the first request. A cold
+	// first request took 357 ms locally, over the 200 ms Redis timeout.
+	// A failure here is temporary (Redis may still be starting), so keep
+	// running: requests get 503 + Retry-After until Redis is back.
+	warmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := store.Warmup(warmCtx); err != nil {
+		srv.Log.Warn("redis warmup failed", "err", err)
+	}
+	cancel()
 
+	// ---- 3. Inventory client -------------------------------------------------
+	// Go keeps only 2 idle connections per host by default; under load every
+	// other call would open a new TCP connection. Keep up to 1000 for reuse.
+	// No overall client timeout: each call gets its own (INVENTORY_TIMEOUT).
 	inv := &orderapi.HTTPInventory{
 		BaseURL: platform.Env("INVENTORY_URL", "http://localhost:8082"),
 		Client: &http.Client{Transport: &http.Transport{
 			MaxIdleConns:        1000,
-			MaxIdleConnsPerHost: 1000, // default is 2, which would open a new TCP conn per request under load
+			MaxIdleConnsPerHost: 1000,
 			IdleConnTimeout:     90 * time.Second,
 		}},
 	}
 
+	// ---- 4. Order API config ---------------------------------------------------
 	cfg := orderapi.Config{
-		RedisTimeout:     platform.EnvDuration("REDIS_TIMEOUT", 200*time.Millisecond),
-		InventoryTimeout: platform.EnvDuration("INVENTORY_TIMEOUT", time.Second),
-		IdemTTL:          platform.EnvDuration("IDEM_TTL", 24*time.Hour),
+		RedisTimeout:     platform.EnvDuration("REDIS_TIMEOUT", 200*time.Millisecond), // Redis normally answers in ~1 ms
+		InventoryTimeout: platform.EnvDuration("INVENTORY_TIMEOUT", time.Second),      // Lua + waiting for the MQ confirm
+		IdemTTL:          platform.EnvDuration("IDEM_TTL", 24*time.Hour),              // how long a retry is recognised
 	}
-	store := redisstore.New(rdb)
-	wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := store.Warmup(wctx); err != nil {
-		// Keep running: requests will get 503 + Retry-After until Redis is back.
-		srv.Log.Warn("redis warmup failed", "err", err)
-	}
-	cancel()
-	rps, burst := platform.EnvInt("RATE_LIMIT_RPS", 1000), platform.EnvInt("RATE_LIMIT_BURST", 2000)
-	limiter, err := orderapi.NewLimiter(platform.Env("RATE_LIMIT_MODE", "local"), float64(rps), burst, store)
-	if err != nil {
-		srv.Log.Error("bad config", "err", err)
-		os.Exit(1)
-	}
-	orderapi.New(cfg, store, inv, limiter).Register(srv.Router)
 
-	srv.Log.Info("config", "redis", rdb.Options().Addr, "inventory", inv.BaseURL,
+	// ---- 5. Rate limiter -------------------------------------------------------
+	// RATE_LIMIT_MODE: local (bucket per instance) / redis (one shared counter)
+	// / off. The switch for the local-vs-distributed experiment.
+	// A bad value is a config mistake that will never fix itself, so stop
+	// here instead of silently running a different experiment.
+	mode := platform.Env("RATE_LIMIT_MODE", "local")
+	rps := platform.EnvInt("RATE_LIMIT_RPS", 1000)
+	burst := platform.EnvInt("RATE_LIMIT_BURST", 2000)
+	limiter, err := orderapi.NewLimiter(mode, float64(rps), burst, store)
+	if err != nil {
+		fail(srv, "bad rate limit config", err)
+	}
+
+	// ---- 6. Wire and run -------------------------------------------------------
+	// Register POST /orders and GET /orders/{id}, log the settings actually in
+	// effect (so each experiment run records its own config), then serve
+	// until SIGTERM.
+	orderapi.New(cfg, store, inv, limiter).Register(srv.Router)
+	srv.Log.Info("config",
+		"redis", redisOpts.Addr, "inventory", inv.BaseURL,
 		"rate_limit_mode", limiter.Mode(), "rate_limit_rps", rps, "rate_limit_burst", burst)
 	srv.Run()
+}
+
+// fail stops at startup on a configuration error.
+func fail(srv *platform.Server, msg string, err error) {
+	srv.Log.Error(msg, "err", err)
+	os.Exit(1)
 }

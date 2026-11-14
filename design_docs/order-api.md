@@ -125,7 +125,7 @@ and the RED metrics can't see it. Values: `reserved`, `replayed`, `sold_out`, `l
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | `8081` | |
-| `REDIS_ADDR` | `localhost:6379` | |
+| `REDIS_URL` | `redis://localhost:6379/0` | same name and format as `scripts/seed.py` |
 | `REDIS_POOL_SIZE` | `100` | connections per instance |
 | `REDIS_TIMEOUT` | `200ms` | per Redis call |
 | `INVENTORY_URL` | `http://localhost:8082` | Inventory ALB |

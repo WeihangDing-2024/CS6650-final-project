@@ -5,7 +5,7 @@
 //
 // A new service only needs:
 //
-//	srv := platform.New("my-service")
+//	srv := platform.New("my-service", "8082")   // name, default port
 //	srv.Router.POST("/things", handler)
 //	srv.Run()
 package platform
@@ -64,8 +64,11 @@ type Server struct {
 }
 
 // New builds a gin engine with the standard middleware and the /healthz and
-// /metrics endpoints already registered.
-func New(name string) *Server {
+// /metrics endpoints already registered. The service listens on the PORT
+// environment variable if set, otherwise on defaultPort (project convention:
+// order-api 8081, inventory 8082, worker 8083 -- infra/prometheus/prometheus.yml
+// scrapes these).
+func New(name, defaultPort string) *Server {
 	gin.SetMode(gin.ReleaseMode)
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", name)
 	slog.SetDefault(log)
@@ -75,7 +78,7 @@ func New(name string) *Server {
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok", "service": name}) })
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
-	return &Server{Name: name, Router: r, Log: log, Port: Env("PORT", "8080")}
+	return &Server{Name: name, Router: r, Log: log, Port: Env("PORT", defaultPort)}
 }
 
 // Run serves until SIGINT/SIGTERM, then drains in-flight requests. ECS sends
