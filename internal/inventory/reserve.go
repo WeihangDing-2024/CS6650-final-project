@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -30,21 +31,32 @@ var reserveSrc string
 // (EVALSHA); go-redis falls back to EVAL if Redis doesn't have it yet.
 var reserveScript = redis.NewScript(reserveSrc)
 
+// reservation is what reserve.lua answered.
+type reservation struct {
+	Result     string // one of the result* constants
+	Status     string // "reserved"/"confirmed" for OK and ALREADY_RESERVED, else ""
+	ReservedAt int64  // Unix ms the stock was deducted, for OK and ALREADY_RESERVED, else 0
+}
+
 // reserveStock runs reserve.lua for one order.
-// It returns the script's result (one of the result* constants) and the
-// order's status ("reserved"/"confirmed", or "" when nothing was reserved).
 // A non-nil error means Redis could not be reached or answered something
 // unexpected; the caller cannot tell whether stock was deducted.
-func (s *Service) reserveStock(ctx context.Context, req reserveRequest) (result, status string, err error) {
+func (s *Service) reserveStock(ctx context.Context, req reserveRequest) (reservation, error) {
 	keys := []string{stockKey(req.SKUID), buyersKey(req.SKUID), orderKey(req.OrderID)}
 	now := time.Now().UnixMilli()
 
 	vals, err := reserveScript.Run(ctx, s.rdb, keys, req.SKUID, req.UserID, now).StringSlice()
 	if err != nil {
-		return "", "", err
+		return reservation{}, err
 	}
-	if len(vals) != 2 {
-		return "", "", fmt.Errorf("reserve.lua: unexpected reply %q", vals)
+	if len(vals) != 3 {
+		return reservation{}, fmt.Errorf("reserve.lua: unexpected reply %q", vals)
 	}
-	return vals[0], vals[1], nil
+	res := reservation{Result: vals[0], Status: vals[1]}
+	if vals[2] != "" {
+		if res.ReservedAt, err = strconv.ParseInt(vals[2], 10, 64); err != nil {
+			return reservation{}, fmt.Errorf("reserve.lua: bad reserved_at %q", vals[2])
+		}
+	}
+	return res, nil
 }
