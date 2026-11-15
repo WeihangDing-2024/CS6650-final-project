@@ -16,6 +16,9 @@ scrape_configs:
       - targets: ["postgres-exporter:9187"]
 
   - job_name: rabbitmq
+    # per-object = one series per queue (main / retry / DLQ depth); the default
+    # /metrics endpoint only has totals across all queues.
+    metrics_path: /metrics/per-object
     static_configs:
       - targets: ["rabbitmq:15692"]
 

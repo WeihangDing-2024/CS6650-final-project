@@ -83,6 +83,7 @@ services:
     image: oliver006/redis_exporter:v1.62.0
     environment:
       REDIS_ADDR: redis://redis:6379
+      REDIS_EXPORTER_CHECK_KEYS: "stock:*"   # exports remaining stock per sku (redis_key_value) for the dashboard
     depends_on:
       redis:
         condition: service_healthy
@@ -102,16 +103,26 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       INVENTORY_URL: http://inventory:8082
-    depends_on: { redis: { condition: service_healthy } }
+    depends_on: { redis: { condition: service_healthy }, inventory: { condition: service_started } }
     healthcheck:   # GET /healthz from the service template; wget ships with the alpine image
       test: ["CMD", "wget", "-qO-", "http://localhost:8081/healthz"]
       interval: 5s
       timeout: 3s
       retries: 10
-  # inventory:
-  #   build: { context: ., dockerfile: cmd/inventory/Dockerfile }
-  #   ports: ["8082:8082"]
-  #   depends_on: { redis: { condition: service_healthy }, rabbitmq: { condition: service_healthy } }
+  inventory:
+    build: { context: ., dockerfile: cmd/inventory/Dockerfile }
+    ports: ["8082:8082"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      AMQP_URL: amqp://guest:guest@rabbitmq:5672/   # same variable name as the worker
+    depends_on:
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:   # port check; can become GET /healthz once inventory uses internal/platform
+      test: ["CMD", "nc", "-z", "localhost", "8082"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   worker:
     build: { context: ., dockerfile: cmd/worker/Dockerfile }
     ports: ["8083:8083"]
