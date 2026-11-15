@@ -1,0 +1,119 @@
+openapi: 3.0.3
+info:
+  title: Order API
+  version: 2.0.0-draft
+  description: |
+    Flash-sale Order API (owner: A). Prose version with the retry rules:
+    design_docs/order-api.md. Downstream: design_docs/inventory-api.md.
+servers:
+  - url: http://localhost:8081
+paths:
+  /orders:
+    post:
+      summary: Buy one item (quantity 1, limit 1 per user per sku)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: One key per purchase attempt; reuse it on every retry of that attempt.
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{8,64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateOrderRequest' }
+            example: { sku_id: sku-1, user_id: alice }
+      responses:
+        '202':
+          description: Stock reserved and the order is on the MQ; the Worker writes Postgres later.
+          headers:
+            Idempotent-Replayed:
+              description: '"true" when the same Idempotency-Key was used before.'
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderAccepted' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Retryable' }
+        '500': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Retryable' }
+  /orders/{order_id}:
+    get:
+      summary: Current status of one order (HGET order:{order_id} status)
+      parameters:
+        - name: order_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The order's status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderStatus' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Retryable' }
+  /healthz:
+    get:
+      summary: Health check for the ALB
+      responses:
+        '200': { description: ok }
+  /metrics:
+    get:
+      summary: Prometheus metrics
+      responses:
+        '200': { description: text exposition format }
+components:
+  schemas:
+    CreateOrderRequest:
+      type: object
+      required: [sku_id, user_id]
+      properties:
+        sku_id: { type: string, pattern: '^[A-Za-z0-9_-]{1,64}$' }
+        user_id: { type: string, pattern: '^[A-Za-z0-9_-]{1,64}$' }
+    Status:
+      type: string
+      description: The status field of the order:{order_id} hash, defined in design_docs/redis-keys.md.
+      enum: [reserved, released, confirmed]
+    OrderAccepted:
+      type: object
+      properties:
+        order_id: { type: string, format: uuid }
+        sku_id: { type: string }
+        user_id: { type: string }
+        status: { $ref: '#/components/schemas/Status' }
+        request_id: { type: string }
+    OrderStatus:
+      type: object
+      properties:
+        order_id: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/Status' }
+    Error:
+      type: object
+      description: Shared error format (same as design_docs/inventory-api.md).
+      properties:
+        error_code:
+          type: string
+          enum: [INVALID_REQUEST, SKU_NOT_FOUND, SOLD_OUT, LIMIT_EXCEEDED, IDEMPOTENCY_KEY_REUSED,
+                 RATE_LIMITED, REDIS_UNAVAILABLE, INVENTORY_UNAVAILABLE, ORDER_NOT_FOUND, INTERNAL_ERROR]
+        message: { type: string }
+        order_id: { type: string, format: uuid }
+        request_id: { type: string }
+  responses:
+    Error:
+      description: Error (see error_code)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Retryable:
+      description: Temporary. Retry after Retry-After seconds with the SAME Idempotency-Key.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
