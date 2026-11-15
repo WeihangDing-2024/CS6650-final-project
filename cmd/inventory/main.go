@@ -7,12 +7,12 @@
 //
 //	PORT                HTTP port, default 8082
 //	REDIS_URL           default redis://localhost:6379/0 (same variable as scripts/seed.py)
-//	RABBITMQ_URL        default amqp://guest:guest@localhost:5672/
+//	AMQP_URL            default amqp://guest:guest@localhost:5672/
 //	MQ_CONFIRM_TIMEOUT  how long to wait for RabbitMQ's confirm, default 1s
 //
 // TODO: once A's service template (internal/platform) is on main, replace the
 // gin setup below with platform.New("inventory") to get /healthz, /metrics,
-// request id and shared logging. inventory.Routes already takes a gin router,
+// and shared logging. inventory.Routes already takes a gin router,
 // so only this file changes.
 package main
 
@@ -31,7 +31,7 @@ import (
 func main() {
 	port := env("PORT", "8082")
 	redisURL := env("REDIS_URL", "redis://localhost:6379/0")
-	rabbitURL := env("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+	rabbitURL := env("AMQP_URL", "amqp://guest:guest@localhost:5672/")
 	confirmTimeout, err := time.ParseDuration(env("MQ_CONFIRM_TIMEOUT", "1s"))
 	if err != nil {
 		log.Fatalf("bad MQ_CONFIRM_TIMEOUT: %v", err)

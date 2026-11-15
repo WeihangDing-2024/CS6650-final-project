@@ -9,7 +9,7 @@
 ## 和 C（Worker）
 
 ### C1 `OrderReserved` 消息格式
-- 状态：待讨论
+- 状态：已确认（2026-11-15）：消息体字段是 `order_id`、`sku_id`、`user_id`、`quantity`、`reserved_at`。request id 全组删除，消息体和 header 里都不带。下表里的 `request_id` 一行作废。
 - 背景：Inventory 扣库存成功后，要往 RabbitMQ 发一条 `OrderReserved` 消息，Worker 收到后写进 Postgres。消息格式是 B 和 C 之间的约定。
 - B 的提议：消息体是 JSON，字段如下：
 

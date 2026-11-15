@@ -13,12 +13,12 @@ const (
 //
 // Delivery is at-least-once: the same order_id can arrive more than once, so
 // the consumer must dedupe on OrderID. The AMQP message_id is set to OrderID.
-// Format still to be confirmed with C (design_docs/to-discuss.md, C1 and C2).
+// Body fields agreed with C on 2026-11-15: order_id, sku_id, user_id, quantity,
+// reserved_at. No request id (dropped team-wide).
 type OrderReserved struct {
 	OrderID    string `json:"order_id"`
 	SKUID      string `json:"sku_id"`
 	UserID     string `json:"user_id"`
 	Quantity   int    `json:"quantity"`    // always 1 for now
-	RequestID  string `json:"request_id"`  // for tracing, may be empty
 	ReservedAt int64  `json:"reserved_at"` // Unix ms, same as reserved_at in Redis order:{order_id}
 }

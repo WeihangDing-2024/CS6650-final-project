@@ -81,7 +81,6 @@ func (p *RabbitPublisher) PublishOrderReserved(ctx context.Context, m messages.O
 		DeliveryMode: amqp.Persistent, // written to disk, survives a broker restart
 		MessageId:    m.OrderID,       // same id on every re-publish, so the consumer can dedupe
 		Timestamp:    time.Now(),
-		Headers:      amqp.Table{"x-request-id": m.RequestID},
 		Body:         body,
 	}
 

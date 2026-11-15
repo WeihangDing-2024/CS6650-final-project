@@ -24,9 +24,6 @@ const (
 	CodeRedisUnavailable = "REDIS_UNAVAILABLE"
 )
 
-// requestIDHeader carries the id that traces one request across services.
-const requestIDHeader = "X-Request-ID"
-
 // Service holds everything Inventory depends on. It is created once at
 // startup and shared by all requests.
 type Service struct {
@@ -108,7 +105,6 @@ func (s *Service) reserve(c *gin.Context) {
 		SKUID:      req.SKUID,
 		UserID:     req.UserID,
 		Quantity:   1,
-		RequestID:  c.GetHeader(requestIDHeader),
 		ReservedAt: res.ReservedAt,
 	}
 	if err := s.pub.PublishOrderReserved(ctx, msg); err != nil {

@@ -190,7 +190,6 @@ func TestReservePublishesOrderReserved(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/reservations", strings.NewReader(body(order1, "alice", "sku-1")))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(requestIDHeader, "req-123")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusCreated {
@@ -202,7 +201,7 @@ func TestReservePublishesOrderReserved(t *testing.T) {
 	}
 	got := pub.sent[0]
 	want := messages.OrderReserved{
-		OrderID: order1, SKUID: "sku-1", UserID: "alice", Quantity: 1, RequestID: "req-123",
+		OrderID: order1, SKUID: "sku-1", UserID: "alice", Quantity: 1,
 		ReservedAt: got.ReservedAt, // checked below
 	}
 	if got != want {
