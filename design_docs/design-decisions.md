@@ -13,7 +13,7 @@
 - 影响：（可选）哪些代码 / 文档 / 实验因此受约束
 ```
 
-目录：[全局](#全局) · [Redis](#redis) · [Order API](#order-api) · [Inventory](#inventory) · [MQ](#mq) · [Worker](#worker)
+目录：[全局](#全局) · [Redis](#redis) · [Order API](#order-api) · [Inventory](#inventory) · [MQ](#mq) · [Postgres](#postgres) · [Worker](#worker)
 
 ---
 
@@ -95,7 +95,77 @@
 
 ## MQ
 
-（暂无）
+消息格式和处理规则见 [mq-contract.md](mq-contract.md)。
+
+### M1 消息体带 `reserved_at`
+- 状态：已定
+- 日期：2026-11-14
+- 决策：OrderReserved 消息体包含 `order_id`、`user_id`、`sku_id`、`reserved_at` 四个字段。
+- 原因：数据库里可以同时记"扣库存时间"和"写入时间"，两者的差就是异步这一段的处理延迟，实验报告要用。只带 `order_id`、让 Worker 自己去 Redis 查其他字段的方案没有采用：每单要多读一次 Redis，而且 Redis 一挂，Worker 也跟着停。
+- 影响：Inventory 补发时，`reserved_at` 要用第一次扣库存的时间，不能用当前时间。怎么拿到原值由 Inventory 决定（目前 `reserve.lua` 返回 `ALREADY_RESERVED` 时只带回 status）。用错了只会让重试过的单延迟算得偏小，不影响库存和订单。
+
+### M2 暂时故障用重试队列，不用原地 requeue，也不在 Worker 里等
+- 状态：已定
+- 日期：2026-11-14
+- 决策：暂时故障时，Worker 把消息副本放进 `order.reserved.retry`，等 5 秒后自动回到主队列。
+- 原因：
+  - 原地 requeue（`nack requeue=true`）会让消息立刻回来，故障期间同一条消息会被反复空转；普通队列也不记录退回了几次，没法设上限。
+  - 在 Worker 里 sleep 再重试，等的这段时间会占住一个处理位，重试次数也只存在 Worker 的内存里，重启就没了。
+  - 用重试队列，失败的单不挡后面的单，重试队列里堆了多少单在 RabbitMQ 和 Prometheus 里都看得到，做故障实验时可以画出来。
+- 代价：Worker 要会发消息，而且必须"先发副本、等确认、再 ack 原消息"；等待时间固定 5 秒，没有逐次加长。
+
+### M3 最多重试 12 次（约 1 分钟）
+- 状态：已定（暂定，实验计划定了以后再调）
+- 日期：2026-11-14
+- 决策：`x-retry-count` 达到 12 后，消息进 DLQ。
+- 原因：进 DLQ 的单库存已扣、数据库里没有，对用户来说是"抢到了但订单没了"，所以只有真处理不了的单才该进 DLQ。12 次约 1 分钟，能覆盖"杀掉数据库再拉起来"这类实验；仍然设上限，是为了防止某种永久性错误被误当成暂时故障、无限重试。
+- 影响：如果故障实验里 Postgres 或 Redis 停超过 1 分钟，这段时间的单会进 DLQ，需要重新评估这个值。
+
+---
+
+## Postgres
+
+表结构见 [postgres-schema.md](postgres-schema.md)。
+
+### P1 删掉 `idempotency_keys` 和 `processed_messages`，Worker 用 `orders` 主键去重
+- 状态：已定
+- 日期：2026-11-14
+- 决策：
+  - 删掉 `idempotency_keys`：Order API 的幂等记录放在 Redis（`idem:{user_id}:{key}`，见 order-api-redis-keys.md），这张表没人用。
+  - 删掉 `processed_messages`：Worker 写订单用 `INSERT ... ON CONFLICT (order_id) DO NOTHING`，订单号已经存在就跳过，不报错，一次写入同时完成登记和去重。
+- 原因：一条 OrderReserved 消息只对应 `orders` 的一行，订单号本身就是去重依据，单独的去重表只会让每单多写一次，还要和订单放在同一个事务里。2026-11-14 实测：50 个连接同时写同一个 order_id，1 行写入，49 次跳过，0 个报错；先写入的事务回滚时，后来的会自己写入。
+- 影响：如果以后同一个订单会有第二种消息（比如取消订单），用主键就分不清两种消息了，要重新考虑。
+
+### P2 `orders` 只留订单号、用户、sku、两个时间
+- 状态：已定
+- 日期：2026-11-14
+- 决策：列为 `order_id`、`user_id`、`sku_id`、`reserved_at`、`created_at`。删掉 `quantity`、`status`、`idempotency_key`、`updated_at`，以及 `user_id`、`sku_id` 上的两个普通索引。
+- 原因：
+  - 一单固定 1 件，消息里也没有数量。
+  - 只有确认的单才会写进来，`status` 永远是 `confirmed`；状态流转在 Redis。
+  - Worker 拿不到 idempotency key（消息里没有），写的行也不会再更新。
+  - 没有程序按 `user_id` 或 `sku_id` 查这张表（Order API 查订单状态读 Redis，对账按 order_id 查），而索引会拖慢高峰期的写入。实验结束后的统计，没有索引也够快（推断，未实测）。
+  - `reserved_at` 用 TIMESTAMPTZ，和 `created_at` 一致，相减直接得到异步链路延迟。
+- 影响：以后要支持取消订单这类状态变化，需要加回 `status` 列。
+
+### P3 `orders` 加唯一约束 `UNIQUE (user_id, sku_id)`
+- 状态：已定
+- 日期：2026-11-14
+- 决策：数据库层再保证一次"每人每个 sku 限购 1 件"。
+- 原因：限购原本只靠 Redis 的 `buyers:{sku_id}`，Redis 崩溃后这个集合会丢。加了约束，同一个用户的第二单写不进账本。`ON CONFLICT (order_id)` 只跳过订单号重复，违反这个约束仍然报错，所以 Worker 能区分"重复消息"和"同一个人买了两次"。
+- 代价：每次写入多更新一个索引。多这一层慢多少可以作为实验的一组对比。
+- 影响：违反约束的消息按"确定会失败的错误"转进 DLQ，这一单的库存已经扣了，由对账脚本处理。
+
+### P4 初始库存记在 `stock_baseline`
+- 状态：已定（暂定，"库存的真相放在哪"待组会讨论）
+- 日期：2026-11-14
+- 决策：新建 `stock_baseline (sku_id, initial_stock, seeded_at)`，由 `seed.py` 写入，实验中不改。
+- 原因：
+  - 目前库存的唯一真相是 Redis 的 `stock:{sku_id}`，Redis 崩溃丢数据后没有可恢复的记录。方向是让 Postgres 能算出库存：`initial_stock` 减去该 sku 的订单数。
+  - 运行中不拿这个数覆盖 Redis：Redis 扣了、Worker 还没写进来的单会让 Postgres 算出来的库存偏大，直接覆盖会超卖。只用于对账检查；从 Postgres 重建 Redis 要先停流量、等 MQ 排空。
+  - 不复用 `inventory` 表：那张表的 `stock` 在 B 的实验里会被扣减，不能当真相。
+  - 不做"库存流水"表：现在没有补货。schema 改起来成本很低（`make reset` 即可），真要补货再升级。
+- 影响：要支持补货时，改成按增减记流水，Redis 那边用 `INCRBY` 而不是 `SET`。
 
 ---
 

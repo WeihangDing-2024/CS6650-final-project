@@ -1,36 +1,23 @@
--- Schema v0 for the flash-sale project. Runs once on first `docker compose up`
--- (re-run with `make reset`). Column names are placeholders until the contracts
--- in docs/contracts/ are finalised in week 1.
+-- Postgres schema for the flash-sale project. Runs once on first `docker compose up`
+-- (re-run with `make reset`). Design and reasons: design_docs/postgres-schema.md
 
--- Orders written by the Worker after consuming OrderReserved.
+-- Confirmed orders, one row per order. Written only by the Worker after it consumes
+-- an OrderReserved message (design_docs/mq-contract.md). Order state lives in Redis.
 CREATE TABLE IF NOT EXISTS orders (
-    order_id        UUID PRIMARY KEY,
-    user_id         TEXT        NOT NULL,
-    sku_id          TEXT        NOT NULL,
-    quantity        INTEGER     NOT NULL CHECK (quantity > 0),
-    status          TEXT        NOT NULL,          -- see docs/contracts/order-states.md
-    idempotency_key TEXT,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS orders_user_id_idx ON orders (user_id);
-CREATE INDEX IF NOT EXISTS orders_sku_id_idx  ON orders (sku_id);
-
--- Idempotency records kept by Order API (owner: A).
-CREATE TABLE IF NOT EXISTS idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    order_id        UUID,
-    status          TEXT        NOT NULL,          -- in_progress | completed | failed
-    response_code   INTEGER,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    order_id    UUID        PRIMARY KEY,            -- Worker dedups on this: INSERT ... ON CONFLICT (order_id) DO NOTHING
+    user_id     TEXT        NOT NULL,
+    sku_id      TEXT        NOT NULL,
+    reserved_at TIMESTAMPTZ NOT NULL,               -- when Inventory deducted the stock (from the message)
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(), -- when the Worker wrote the row
+    CONSTRAINT orders_one_per_user_per_sku UNIQUE (user_id, sku_id)
 );
 
--- Messages already consumed by the Worker (owner: C). Dedup for at-least-once delivery.
-CREATE TABLE IF NOT EXISTS processed_messages (
-    message_id      TEXT PRIMARY KEY,
-    order_id        UUID,
-    processed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+-- Starting stock per sku, written by scripts/seed.py. Never changed during a run.
+-- Stock implied by Postgres = initial_stock - number of orders for that sku.
+CREATE TABLE IF NOT EXISTS stock_baseline (
+    sku_id        TEXT        PRIMARY KEY,
+    initial_stock INTEGER     NOT NULL CHECK (initial_stock >= 0),
+    seeded_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- DB-side inventory, only used by the "DB row lock" / "optimistic lock" strategies
