@@ -103,6 +103,8 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       INVENTORY_URL: http://inventory:8082
+      RATE_LIMIT_MODE: ${RATE_LIMIT_MODE:-local}   # local / redis / off (design_docs/order-api.md)
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-1000}
     depends_on: { redis: { condition: service_healthy }, inventory: { condition: service_started } }
     healthcheck:   # GET /healthz from the service template; wget ships with the alpine image
       test: ["CMD", "wget", "-qO-", "http://localhost:8081/healthz"]

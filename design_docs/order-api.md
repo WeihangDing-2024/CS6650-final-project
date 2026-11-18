@@ -9,7 +9,7 @@ Machine-readable version: [order-api.openapi.yaml](order-api.openapi.yaml). Code
 | Part | State |
 |---|---|
 | `POST /orders` → `POST /reservations`, `GET /orders/{order_id}`, `/healthz`, `/metrics` (RED) | Implemented (week 1) |
-| Idempotency (`Idempotency-Key`, 422, retry rules), rate limiting (429, `RATE_LIMIT_*`), `orders_total` | Defined in this doc, implemented in the week of 11/16 (distributed rate limiting: 11/23) |
+| Idempotency (`Idempotency-Key`, 422, retry rules), rate limiting (429, `RATE_LIMIT_MODE` local / redis / off), `orders_total` | Implemented (week of 11/16) |
 
 Every request goes through four steps, in order (the "Order API" lane of the Lucidchart):
 
