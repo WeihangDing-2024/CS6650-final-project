@@ -167,8 +167,16 @@ and the RED metrics can't see it. Values: `reserved`, `replayed`, `sold_out`, `l
 | Mode | How | Cost | Accuracy |
 |---|---|---|---|
 | `local` | One token bucket in each instance's memory | none | Cluster total = `RPS × instances`; drifts when the ALB splits unevenly |
-| `redis` | All instances share `INCR ratelimit:<second>` | One extra Redis round trip per request, on the same Redis as the stock | Exact cluster total per second |
+| `redis` | All instances share `INCR ratelimit:<second>` | One extra Redis round trip per request, on the same Redis as the stock | Exact cluster total per second (fixed window: up to 2× at a window edge) |
 | `off` | No limit | — | Baseline, for finding the breaking point |
+
+In `redis` mode a Redis error lets the request through (fail open): the idempotency check right
+after it fails too and answers 503, so nothing extra gets in. With docker compose the mode is set
+from the shell: `RATE_LIMIT_MODE=redis RATE_LIMIT_RPS=500 docker compose up -d order-api`
+(`RATE_LIMIT_BURST` likewise). The startup log line `config` records the values in effect.
+
+Watching it: Grafana "Flash sale overview", row **1b. Order API outcomes** — outcomes per second,
+the share turned away (`rate_limited`, `in_progress`, `redis_unavailable`), and totals.
 
 ## Design decisions and why
 

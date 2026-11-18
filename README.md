@@ -24,7 +24,7 @@ make reset     # stop and wipe volumes (re-runs schema + queue definitions)
 | Prometheus | http://localhost:9090 | none |
 | Grafana | http://localhost:3000 | anonymous admin (admin / admin) |
 | Order API | `localhost:8081` | none |
-| Inventory | `localhost:8082` | week 2 |
+| Inventory | `localhost:8082` | none |
 | Worker | `localhost:8083` (healthz + metrics only) | none |
 
 ## Layout
@@ -40,8 +40,9 @@ infra/
   grafana/provisioning    datasource + dashboard provider
 cmd/<service>/            Go services (order-api, inventory, worker)
 internal/platform/        shared service template (owner A) -- see its README
-internal/orderapi/        Order API (owner A): handlers, Inventory client, and its Redis access in
-                          store.go (read-only order status)
+internal/orderapi/        Order API (owner A): orderapi.go (POST /orders flow, GET /orders/{id}),
+                          inventory.go (client), store.go + lua/claim.lua (idempotency record and
+                          in-flight lock in Redis), limiter.go (RATE_LIMIT_MODE local / redis / off)
 internal/worker/          Worker (owner C): message parsing, Postgres + Redis writes, RabbitMQ consumer
 scripts/publish_test.py   pretends to be Inventory: publishes OrderReserved and checks the Worker confirmed it
 design_docs/              design docs, by owner: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A)

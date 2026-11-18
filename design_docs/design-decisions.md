@@ -79,7 +79,64 @@
 
 ## Order API
 
-（暂无）
+接口和行为细节见 [order-api.md](order-api.md)，Redis 键见 [order-api-redis-keys.md](order-api-redis-keys.md)。
+
+### A1 order_id 由 Order API 生成，用 UUIDv7
+- 状态：已定
+- 日期：2026-11-14
+- 决策：每个新的幂等 key 第一次出现时，Order API 生成一个 UUIDv7 作为 order_id，并和这个 key 绑定。客户端不能自己指定 order_id。
+- 原因：
+  - 同一次购买的所有重试都要带同一个 order_id，Inventory 的 Lua 才能认出"已经扣过"。order_id 和幂等 key 绑定后，这一点由 Order API 保证，不依赖客户端。
+  - 客户端不能选 order_id，就没法故意或碰巧撞上别人的订单号。
+  - UUIDv7 按时间递增，作为 Postgres 主键时写入集中在索引末尾，比随机 UUID 对索引更友好。
+- 影响：Inventory 和 Worker 都校验 order_id 是 UUID。
+
+### A2 幂等记录放在 Redis，不放 Postgres
+- 状态：已定
+- 日期：2026-11-14
+- 决策：`Idempotency-Key` 必填；记录存在 `idem:{user_id}:{key}`（Hash，默认保留 24 小时），由 `claim.lua` 原子地"查或建"。
+- 原因：
+  - 每个请求都要先查幂等记录，高峰时查询量和请求量一样大。放在 Postgres 等于把流量高峰直接引到我们要保护的数据库上。
+  - Redis 本来就在请求路径上，多一次查询约 1 ms；查和建放在一个 Lua 里，两个并发请求不可能各自建出一单。
+  - key 按 user_id 分开，两个用户的客户端碰巧生成同一个 key 也不会互相影响。
+- 影响：Redis 挂了时 Order API 无法判断是不是重试，只能返回 503（见 A5）。Postgres 里原来的 `idempotency_keys` 表已删除（P1）。
+
+### A3 重试时的处理规则：只有 confirmed 才直接返回成功
+- 状态：已定
+- 日期：2026-11-14
+- 决策：同一个 key 再来时：请求体不同 → 422；之前被拒绝（售罄 / 限购 / sku 不存在）→ 直接返回同样的错误，不调 Inventory；`order:{id}` 状态是 `confirmed` → 202；其他（`reserved` / `released` / 不存在）→ 用同一个 order_id 再调一次 Inventory。Inventory 超时后也一样，先读状态，只有 `confirmed` 才返回 202，否则 503。
+- 原因：`reserved` 只说明库存扣了，不说明消息进了 MQ（上一次可能是 `MQ_TIMEOUT`）。再调一次 Inventory，它会回答"已扣过"并重发消息，Worker 按 order_id 去重。代价是重试时会有重复消息；换来的是：告诉客户端成功的每一单，消息都一定在 MQ 里。
+- 影响：所有成功都用 202，客户端只需要处理一种成功码，靠响应里的 `status` 区分 `reserved` 和 `confirmed`。
+
+### A4 同一个 key 同时只允许一个请求调 Inventory（处理中锁）
+- 状态：已定
+- 日期：2026-11-18
+- 决策：要调 Inventory 的请求，在 `claim.lua` 里同时拿 `inflight:{user_id}:{key}`（`SET NX PX`）。这期间同一个 key 的其他请求返回 409 `REQUEST_IN_PROGRESS` + `Retry-After: 1`。锁在请求结束时按 token 释放；持有者挂掉时，`IDEM_LOCK_TTL`（默认 `INVENTORY_TIMEOUT` + 1s）后自动过期。
+- 原因：没有锁时，同一单的两次重试可能同时到达 Inventory。等 Inventory 加上"发 MQ 失败就回滚"之后，可能一个发成功、另一个把库存还回去，结果超卖。用 409 而不是 503，是为了在指标里把"同一单还在处理"和"服务不可用"分开。
+- 影响：客户端（包括 Locust）收到 409 时要看 error_code：`REQUEST_IN_PROGRESS` 可以用同一个 key 重试，`SOLD_OUT` / `LIMIT_EXCEEDED` 不能重试。锁的 TTL 必须比 `INVENTORY_TIMEOUT` + `REDIS_TIMEOUT` 长，启动时检查。2026-11-18 在 compose 上实测：30 个同 key 并发请求，21 个 202、9 个 409，库存只扣 1。
+
+### A5 Order API 自己不重试，下游出问题就快速返回 503 + Retry-After
+- 状态：已定
+- 日期：2026-11-14
+- 决策：Redis 调用超时 200 ms、Inventory 调用超时 1 s；超时或下游返回 503 时，Order API 直接返回 503 + `Retry-After: 1`，由客户端用同一个 key 重试。
+- 原因：过载时在服务端重试，会让本来就慢的下游承受双倍流量（重试风暴）。交给客户端重试，配合幂等 key，既安全又能把重试分散到之后的时间里。
+- 影响：重试实验里看到的重试次数，全部来自客户端，可以在 Locust 一侧统计。
+
+### A6 限流三种模式可切换：local / redis / off
+- 状态：已定
+- 日期：2026-11-14
+- 决策：`RATE_LIMIT_MODE` 选择：`local` 每个实例内存里一个令牌桶（默认）；`redis` 所有实例共用 `INCR ratelimit:<秒>`，按整个集群限流；`off` 不限流。超限返回 429 + `Retry-After`。`redis` 模式下 Redis 出错时放行（fail open）。
+- 原因：
+  - 这是 A 的实验本身："单机限流 vs 分布式限流"在准确度和成本上的取舍，切换只改环境变量，不改代码。
+  - `off` 用来找系统在没有保护时的崩溃点，作为基线。
+  - fail open：Redis 挂了时，紧接着的幂等检查也会失败并返回 503，所以限流这一步放行不会多放进任何请求。
+- 影响：`redis` 模式是固定一秒窗口，窗口交界处最多可能放进 2 倍流量，各实例时钟不一致时也会有偏差，分析实验结果时要考虑（见 order-api-redis-keys.md）。2026-11-18 实测：每秒 20、100 个并发请求，redis 模式放行 40（跨了两个窗口），local 模式（桶容量 20）放行 37。
+
+### A7 启动时预热 Redis
+- 状态：已定
+- 日期：2026-11-14
+- 决策：启动时先 `PING`，再 `SCRIPT LOAD` 所有 Order API 用到的 Lua 脚本。预热失败只记警告，不退出。
+- 原因：本地实测，冷启动后第一个请求要 357 ms（新建连接，加上第一次执行 Lua 多一次往返），超过 200 ms 的 Redis 超时，直接返回 503。预热失败不退出，是因为 Redis 可能只是还没起来，之后的请求会返回 503，等 Redis 恢复后自然正常。
 
 ---
 
