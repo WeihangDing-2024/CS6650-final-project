@@ -10,6 +10,7 @@ Machine-readable version: [order-api.openapi.yaml](order-api.openapi.yaml). Code
 |---|---|
 | `POST /orders` → `POST /reservations`, `GET /orders/{order_id}`, `/healthz`, `/metrics` (RED) | Implemented (week 1) |
 | Idempotency (`Idempotency-Key`, 422, retry rules), rate limiting (429, `RATE_LIMIT_MODE` local / redis / off), `orders_total` | Implemented (week of 11/16) |
+| In-flight lock per Idempotency-Key (409 `REQUEST_IN_PROGRESS`) | Implemented (week of 11/16) |
 
 Every request goes through four steps, in order (the "Order API" lane of the Lucidchart):
 
@@ -70,13 +71,14 @@ same key also carries the header `Idempotent-Replayed: true`.
 | 404 | `SKU_NOT_FOUND` | The sku was never seeded | Not retry |
 | 409 | `SOLD_OUT` | No stock left | Not retry |
 | 409 | `LIMIT_EXCEEDED` | This user already bought this sku | Not retry |
+| 409 | `REQUEST_IN_PROGRESS` | Another request with the same key is still calling Inventory | Wait `Retry-After` s, retry with **the same key** |
 | 422 | `IDEMPOTENCY_KEY_REUSED` | Same key, different body | Use a new key |
 | 429 | `RATE_LIMITED` | Over the rate limit | Wait `Retry-After` s, retry with **the same key** |
 | 503 | `REDIS_UNAVAILABLE` | Redis down or slower than `REDIS_TIMEOUT` | Same |
 | 503 | `INVENTORY_UNAVAILABLE` | Inventory timed out, refused the connection, or returned 503 (its own error_code is in `message`) | Same |
 | 500 | `INTERNAL_ERROR` | Should not happen (e.g. Inventory answered 400 — the two sides disagree on the contract) | Report a bug |
 
-**Every 429 and 503 is safe to retry with the same key.** A key always maps to the same
+**Every 429, 503 and 409 `REQUEST_IN_PROGRESS` is safe to retry with the same key.** A key always maps to the same
 order_id, and the Lua script answers "already reserved" for an order_id it has already
 deducted instead of deducting again — so a retry never buys twice.
 
@@ -87,7 +89,16 @@ deducted instead of deducting again — so a retry never buys twice.
 | Body differs from the first request | 422 | no |
 | First attempt was rejected (sold out / limit / unknown sku) | The same error again | no |
 | `HGET order:{order_id} status` is `confirmed` | 202 | no |
+| Another request with this key is calling Inventory right now | 409 `REQUEST_IN_PROGRESS` + `Retry-After` | no |
 | `reserved` / `released` / key missing | Call again **with the same order_id** | yes |
+
+**One request per key at a time (in-flight lock).** A request that is going to call Inventory first
+takes `inflight:{user_id}:{key}` in the same atomic step as the idempotency check, and frees it when
+it is done (success, rejection or error). A second request with that key in the meantime gets 409
+`REQUEST_IN_PROGRESS` instead of calling Inventory too. Without the lock, two retries of one order
+could reach Inventory together; once Inventory rolls back on an MQ failure, one could publish
+while the other gives the stock back — an oversell. The lock expires after `IDEM_LOCK_TTL` in case
+the instance holding it dies.
 
 Why `reserved` still calls Inventory instead of answering 202: `reserved` only says the stock
 was taken, not that the MQ message went out (the last attempt may have been `MQ_TIMEOUT`).
@@ -131,7 +142,7 @@ A timeout means we don't know whether Inventory finished. The Order API reads `H
 
 `orders_total{outcome}` counts business outcomes, because an oversell is still an HTTP 200
 and the RED metrics can't see it. Values: `reserved`, `replayed`, `sold_out`, `limit_exceeded`,
-`sku_not_found`, `key_reused`, `invalid`, `rate_limited`, `redis_unavailable`,
+`sku_not_found`, `key_reused`, `in_progress`, `invalid`, `rate_limited`, `redis_unavailable`,
 `inventory_unavailable`, `inventory_mq_unavailable`, `inventory_mq_timeout`,
 `inventory_redis_unavailable`, `error`.
 
@@ -146,6 +157,7 @@ and the RED metrics can't see it. Values: `reserved`, `replayed`, `sold_out`, `l
 | `INVENTORY_URL` | `http://localhost:8082` | Inventory ALB |
 | `INVENTORY_TIMEOUT` | `1s` | per Inventory call |
 | `IDEM_TTL` | `24h` | how long an idempotency record is kept |
+| `IDEM_LOCK_TTL` | `INVENTORY_TIMEOUT` + 1s | how long the in-flight lock lives if its holder dies; must be longer than `INVENTORY_TIMEOUT` + `REDIS_TIMEOUT` (checked at startup) |
 | `RATE_LIMIT_MODE` | `local` | `local` / `redis` / `off`, see below |
 | `RATE_LIMIT_RPS` | `1000` | `local`: per instance; `redis`: whole cluster |
 | `RATE_LIMIT_BURST` | `2000` | bucket size, `local` only |

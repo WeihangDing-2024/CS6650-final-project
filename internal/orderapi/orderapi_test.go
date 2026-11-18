@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +25,10 @@ import (
 // model of Inventory's Lua. Like the real Inventory it writes the status field
 // of the order:{order_id} hash, which the Order API reads.
 type fakeInventory struct {
-	mu       sync.Mutex // the concurrency test calls it from several goroutines
+	mu       sync.Mutex    // the concurrency test calls it from several goroutines
+	delay    time.Duration // how long each call takes (outside mu, so calls can overlap)
+	inFlight atomic.Int32
+	maxSeen  atomic.Int32 // most calls ever running at the same time
 	rdb      *redis.Client
 	stock    int
 	buyers   map[string]bool
@@ -49,6 +53,14 @@ func (f *fakeInventory) setStatus(id string, st Status) {
 }
 
 func (f *fakeInventory) Reserve(_ context.Context, r ReserveRequest, requestID string) (ReserveReply, error) {
+	n := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for {
+		if m := f.maxSeen.Load(); n <= m || f.maxSeen.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	time.Sleep(f.delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -120,7 +132,7 @@ func setup(t *testing.T, stock int) *env {
 
 func (e *env) mount(lim Limiter) {
 	e.srv = platform.New("order-api-test", "0")
-	cfg := Config{RedisTimeout: 200 * time.Millisecond, InventoryTimeout: time.Second, IdemTTL: time.Hour}
+	cfg := Config{RedisTimeout: 200 * time.Millisecond, InventoryTimeout: time.Second, IdemTTL: time.Hour, LockTTL: 2 * time.Second}
 	New(cfg, e.store, e.inv, lim).Register(e.srv.Router)
 }
 
@@ -347,27 +359,86 @@ func TestInventoryContractMismatch(t *testing.T) {
 }
 
 // Concurrent requests with one key (a client that retries before the first
-// answer arrives) all get the same order_id, and stock is taken once.
+// answer arrives): only one at a time reaches Inventory, the others get 409
+// REQUEST_IN_PROGRESS, all carry the same order_id, and stock is taken once.
 func TestConcurrentSameKey(t *testing.T) {
 	e := setup(t, 10)
+	e.inv.delay = 50 * time.Millisecond // keep the first call open while the rest arrive
 	const n = 20
-	ids := make([]any, n)
+	rs := make([]resp, n)
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ids[i] = e.post("key-00000001", alice).body["order_id"]
+			rs[i] = e.post("key-00000001", alice)
 		}()
 	}
 	wg.Wait()
-	for _, id := range ids {
-		if id == nil || id != ids[0] {
-			t.Fatalf("order_ids differ: %v", ids)
+	accepted := 0
+	for _, r := range rs {
+		switch {
+		case r.code == 202:
+			accepted++
+		case r.code == 409 && r.errCode() == CodeInProgress && r.hdr.Get("Retry-After") == "1":
+		default:
+			t.Fatalf("want 202 or 409 REQUEST_IN_PROGRESS, got %d %v", r.code, r.body)
 		}
+		if r.body["order_id"] != rs[0].body["order_id"] {
+			t.Fatalf("order_ids differ: %v vs %v", r.body["order_id"], rs[0].body["order_id"])
+		}
+	}
+	if accepted == 0 || e.inv.calls != accepted {
+		t.Fatalf("accepted=%d inventory calls=%d: every 202 is one Inventory call", accepted, e.inv.calls)
+	}
+	if m := e.inv.maxSeen.Load(); m != 1 {
+		t.Fatalf("%d Inventory calls ran at once for one key, want 1", m)
 	}
 	if e.inv.deducted != 1 {
 		t.Fatalf("deducted=%d, want 1", e.inv.deducted)
+	}
+	if e.mr.Exists(InflightKey("alice", "key-00000001")) {
+		t.Fatal("lock left behind")
+	}
+}
+
+// A request that finds the lock taken does not call Inventory; once the lock
+// is gone (released, or expired after its holder died) the retry goes through.
+func TestInProgress(t *testing.T) {
+	e := setup(t, 10)
+	first := e.post("key-00000001", alice)
+	if first.code != 202 {
+		t.Fatalf("first: %d %v", first.code, first.body)
+	}
+	e.mr.Set(InflightKey("alice", "key-00000001"), "someone-else") // a request still in flight
+	e.mr.SetTTL(InflightKey("alice", "key-00000001"), 2*time.Second)
+	r := e.post("key-00000001", alice)
+	if r.code != 409 || r.errCode() != CodeInProgress || r.hdr.Get("Retry-After") != "1" || r.body["order_id"] != first.body["order_id"] {
+		t.Fatalf("busy: %d %v %v", r.code, r.body, r.hdr)
+	}
+	if e.inv.calls != 1 {
+		t.Fatalf("a busy key must not reach Inventory: calls=%d", e.inv.calls)
+	}
+	if !e.mr.Exists(InflightKey("alice", "key-00000001")) {
+		t.Fatal("a 409 must not release someone else's lock")
+	}
+	e.mr.FastForward(3 * time.Second)
+	if r := e.post("key-00000001", alice); r.code != 202 || e.inv.calls != 2 {
+		t.Fatalf("after the lock expired: %d %v calls=%d", r.code, r.body, e.inv.calls)
+	}
+}
+
+// The lock is released on every way out: success, rejection, Inventory error.
+func TestLockReleased(t *testing.T) {
+	e := setup(t, 1)
+	e.inv.mode = "down"
+	e.post("key-00000001", alice)                                // 503
+	e.post("key-00000002", `{"sku_id":"sku-1","user_id":"bob"}`) // 202, takes the last unit
+	e.post("key-00000003", `{"sku_id":"sku-1","user_id":"cat"}`) // 409 sold out
+	for _, k := range []string{InflightKey("alice", "key-00000001"), InflightKey("bob", "key-00000002"), InflightKey("cat", "key-00000003")} {
+		if e.mr.Exists(k) {
+			t.Fatalf("%s left behind", k)
+		}
 	}
 }
 

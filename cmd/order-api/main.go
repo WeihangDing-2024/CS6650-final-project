@@ -6,7 +6,7 @@
 //  1. Service      -- the shared template (healthz, metrics, request id, logs)
 //  2. Redis        -- connection pool, then warm-up
 //  3. Inventory    -- HTTP client that calls POST /reservations
-//  4. Order config -- timeouts and the idempotency TTL
+//  4. Order config -- timeouts, the idempotency TTL and the in-flight lock TTL
 //  5. Rate limiter -- local / redis / off
 //  6. Wire and run
 //
@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"time"
@@ -73,6 +74,13 @@ func main() {
 		InventoryTimeout: platform.EnvDuration("INVENTORY_TIMEOUT", time.Second),      // Lua + waiting for the MQ confirm
 		IdemTTL:          platform.EnvDuration("IDEM_TTL", 24*time.Hour),              // how long a retry is recognised
 	}
+	// In-flight lock per Idempotency-Key: one Inventory call plus a margin for
+	// the status check after a timeout. Shorter than that lets two requests
+	// with one key call Inventory at once, which the lock exists to prevent.
+	cfg.LockTTL = platform.EnvDuration("IDEM_LOCK_TTL", cfg.InventoryTimeout+time.Second)
+	if cfg.LockTTL <= cfg.InventoryTimeout+cfg.RedisTimeout {
+		fail(srv, "bad IDEM_LOCK_TTL", fmt.Errorf("%s must be longer than INVENTORY_TIMEOUT + REDIS_TIMEOUT (%s)", cfg.LockTTL, cfg.InventoryTimeout+cfg.RedisTimeout))
+	}
 
 	// ---- 5. Rate limiter -------------------------------------------------------
 	// RATE_LIMIT_MODE: local (bucket per instance) / redis (one shared counter)
@@ -94,7 +102,8 @@ func main() {
 	orderapi.New(cfg, store, inv, limiter).Register(srv.Router)
 	srv.Log.Info("config",
 		"redis", redisOpts.Addr, "inventory", inv.BaseURL,
-		"rate_limit_mode", limiter.Mode(), "rate_limit_rps", rps, "rate_limit_burst", burst)
+		"rate_limit_mode", limiter.Mode(), "rate_limit_rps", rps, "rate_limit_burst", burst,
+		"idem_lock_ttl", cfg.LockTTL.String())
 	srv.Run()
 }
 

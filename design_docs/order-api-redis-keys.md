@@ -10,6 +10,7 @@ repeated here. In the Order API all key names come from `internal/orderapi/store
 | Key | Type | Value | Written by | Expires |
 |---|---|---|---|---|
 | `idem:{user_id}:{idempotency_key}` | Hash | What this idempotency key is bound to; fields below | Order API | `IDEM_TTL` (default 24h) |
+| `inflight:{user_id}:{idempotency_key}` | String | Token of the request currently calling Inventory with this key (the in-flight lock) | Order API (`claim.lua`, freed by `release`) | `IDEM_LOCK_TTL` (default `INVENTORY_TIMEOUT` + 1s) |
 | `ratelimit:{unix_second}` | String (int) | Requests admitted in that second; only when `RATE_LIMIT_MODE=redis` | Order API (`INCR`) | 2 s |
 
 Of B's keys, the Order API only **reads** one field: `HGET order:{order_id} status`
@@ -50,9 +51,22 @@ record and never touch B's keys.
 
 ## Idempotency script `claim.lua` (atomic)
 
-`KEYS = [idem:{user_id}:{key}]`, `ARGV = [candidate order_id, req_hash, now_ms, ttl_seconds]`
+`KEYS = [idem:{user_id}:{key}, inflight:{user_id}:{key}]`,
+`ARGV = [candidate order_id, req_hash, now_ms, ttl_seconds, lock_token, lock_ttl_ms]`
 
-1. Read `order_id`, `req_hash`, `result`. If present → return `{0, order_id, req_hash, result}` and change nothing.
-2. Otherwise write `order_id`, `req_hash`, `created_at`, set the TTL, and return `{1, candidate order_id, req_hash, ""}`.
+Returns `{is_new, order_id, req_hash, result, lock}`; `lock` is `1` (this request holds the lock),
+`0` (no Inventory call needed, so no lock) or `-1` (another request holds it).
 
-Reading and writing happen in one script, so two concurrent requests with the same key can never create two orders.
+1. Read `order_id`, `req_hash`, `result`. If present:
+   - different `req_hash` or a remembered `result` → return `{0, order_id, req_hash, result, 0}`; the
+     request is answered (422 or the remembered error) without Inventory.
+   - otherwise `SET inflight:… <token> NX PX <lock_ttl>`: taken → `{0, …, 1}`; already held → `{0, …, -1}`.
+2. Otherwise write `order_id`, `req_hash`, `created_at`, set the TTL, take the lock, and return
+   `{1, candidate order_id, req_hash, "", 1}`.
+
+Reading and writing happen in one script, so two concurrent requests with the same key can never
+create two orders, and never both call Inventory.
+
+**Freeing the lock:** a second small script deletes `inflight:…` only if it still holds this
+request's token. If the lock had expired and another request took it, a plain `DEL` would remove
+theirs. The token is the request's own candidate order_id (unique per request).
