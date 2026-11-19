@@ -36,7 +36,6 @@ type fakeInventory struct {
 	calls    int
 	deducted int // how many times stock was actually taken
 	orderIDs []string
-	reqIDs   []string
 	// next-call mode: "" normal | "down" (no answer, nothing done) |
 	// "lost_reply" (work done, no answer) | "lost_reply_confirmed" (work done
 	// and already confirmed, no answer) | "mq_fail" (rolled back, 503) |
@@ -52,7 +51,7 @@ func (f *fakeInventory) setStatus(id string, st Status) {
 	f.rdb.HSet(context.Background(), OrderKey(id), "status", string(st))
 }
 
-func (f *fakeInventory) Reserve(_ context.Context, r ReserveRequest, requestID string) (ReserveReply, error) {
+func (f *fakeInventory) Reserve(_ context.Context, r ReserveRequest) (ReserveReply, error) {
 	n := f.inFlight.Add(1)
 	defer f.inFlight.Add(-1)
 	for {
@@ -65,7 +64,6 @@ func (f *fakeInventory) Reserve(_ context.Context, r ReserveRequest, requestID s
 	defer f.mu.Unlock()
 	f.calls++
 	f.orderIDs = append(f.orderIDs, r.OrderID)
-	f.reqIDs = append(f.reqIDs, requestID)
 	mode := f.mode
 	f.mode = ""
 	switch mode {

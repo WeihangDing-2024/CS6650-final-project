@@ -12,8 +12,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-
-	"flashsale/internal/platform"
 )
 
 // IDs end up inside Redis keys, so no ':' separators and bounded length.
@@ -119,7 +117,7 @@ func (h *Handler) createOrder(c *gin.Context) {
 	// 4. Ask Inventory to reserve one unit.
 	ictx, icancel := context.WithTimeout(ctx, h.cfg.InventoryTimeout)
 	defer icancel()
-	reply, err := h.inv.Reserve(ictx, ReserveRequest{OrderID: orderID, UserID: req.UserID, SKUID: req.SKUID}, platform.RequestID(c))
+	reply, err := h.inv.Reserve(ictx, ReserveRequest{OrderID: orderID, UserID: req.UserID, SKUID: req.SKUID})
 	if err != nil {
 		h.inventoryUnknown(c, orderID, req, err)
 		return

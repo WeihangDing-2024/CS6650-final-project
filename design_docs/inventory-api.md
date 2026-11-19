@@ -14,7 +14,7 @@
 | `user_id` | string | 是 | 用于限购 |
 | `sku_id` | string | 是 | 必须是 seed 里写过的 sku |
 
-request id 放在 header 里，由服务模板统一处理（owner: A）。
+Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，跨服务用 `order_id` 追踪（#12）。
 
 **返回**
 

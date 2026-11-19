@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-
-	"flashsale/internal/platform"
 )
 
 // Inventory error codes the Order API acts on (design_docs/inventory-api.md).
@@ -40,7 +38,7 @@ type Inventory interface {
 	// Reserve returns an error only when there is no usable answer (timeout,
 	// connection refused, undecodable body); the reservation may or may not
 	// have happened.
-	Reserve(ctx context.Context, req ReserveRequest, requestID string) (ReserveReply, error)
+	Reserve(ctx context.Context, req ReserveRequest) (ReserveReply, error)
 }
 
 // HTTPInventory calls the real Inventory service through its ALB.
@@ -49,14 +47,13 @@ type HTTPInventory struct {
 	Client  *http.Client
 }
 
-func (h *HTTPInventory) Reserve(ctx context.Context, req ReserveRequest, requestID string) (ReserveReply, error) {
+func (h *HTTPInventory) Reserve(ctx context.Context, req ReserveRequest) (ReserveReply, error) {
 	body, _ := json.Marshal(req)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+"/reservations", bytes.NewReader(body))
 	if err != nil {
 		return ReserveReply{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set(platform.RequestIDHeader, requestID)
 
 	resp, err := h.Client.Do(httpReq)
 	if err != nil {
