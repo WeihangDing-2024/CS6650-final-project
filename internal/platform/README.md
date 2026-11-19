@@ -7,7 +7,7 @@ Every Go service (`order-api`, `inventory`, `worker`) starts from
 |------|---------|
 | `GET /healthz` | `{"status":"ok","service":"<name>"}` — point the ALB / ECS health check here |
 | `GET /metrics` | Prometheus. `http_requests_total{service,method,endpoint,status}`, `http_request_duration_seconds{service,method,endpoint}` (histogram → p50/p99), `http_requests_in_flight{service}` |
-| Request ID | Reads `X-Request-ID` or creates a UUID, echoes it back. Get it with `platform.RequestID(c)` and **forward it on every outgoing call / MQ message** so one request can be traced across services |
+| Request ID | Reads `X-Request-ID` or creates a UUID, echoes it back. Get it with `platform.RequestID(c)`. It is valid **inside one service only** (its logs and its response); it is not forwarded to other services or MQ messages. Across services, trace an order by `order_id` |
 | JSON logs | `slog` JSON to stdout, one `"msg":"request"` line per request with `request_id`, `endpoint`, `status`, `latency_ms` |
 | Graceful shutdown | SIGTERM (ECS scale-in) stops accepting, waits up to 10 s for in-flight requests |
 | Config helpers | `platform.Env`, `EnvInt`, `EnvDuration` with defaults |

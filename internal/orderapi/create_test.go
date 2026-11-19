@@ -9,8 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-
-	"flashsale/internal/platform"
 )
 
 func TestValidation(t *testing.T) {
@@ -172,7 +170,8 @@ func TestRateLimitModes(t *testing.T) {
 	}
 }
 
-// What the Order API sends to Inventory: a UUIDv7 order_id and the request id.
+// What the Order API sends to Inventory: a UUIDv7 order_id and no request id
+// (request ids stay inside one service; order_id traces across services).
 func TestSentToInventory(t *testing.T) {
 	e := setup(t, 10)
 	r := e.post("key-00000001", alice)
@@ -181,9 +180,6 @@ func TestSentToInventory(t *testing.T) {
 	}
 	if id, err := uuid.Parse(e.inv.orderIDs[0]); err != nil || id.Version() != 7 || id.String() != r.body["order_id"] {
 		t.Fatalf("order_id %q must be the UUIDv7 returned to the client (%v)", e.inv.orderIDs[0], r.body["order_id"])
-	}
-	if got := e.inv.reqIDs[0]; got == "" || got != r.hdr.Get(platform.RequestIDHeader) {
-		t.Fatalf("request id not forwarded: sent %q, returned %q", got, r.hdr.Get(platform.RequestIDHeader))
 	}
 }
 
