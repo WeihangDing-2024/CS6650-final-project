@@ -35,7 +35,18 @@ paths:
               schema: { $ref: '#/components/schemas/OrderAccepted' }
         '400': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
-        '409': { $ref: '#/components/responses/Error' }
+        '409':
+          description: >
+            SOLD_OUT / LIMIT_EXCEEDED: final, do not retry.
+            REQUEST_IN_PROGRESS: another request with this key is still running;
+            retry after Retry-After seconds with the SAME Idempotency-Key.
+          headers:
+            Retry-After:
+              description: Only with REQUEST_IN_PROGRESS.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '422': { $ref: '#/components/responses/Error' }
         '429': { $ref: '#/components/responses/Retryable' }
         '500': { $ref: '#/components/responses/Error' }
@@ -99,7 +110,7 @@ components:
         error_code:
           type: string
           enum: [INVALID_REQUEST, SKU_NOT_FOUND, SOLD_OUT, LIMIT_EXCEEDED, IDEMPOTENCY_KEY_REUSED,
-                 RATE_LIMITED, REDIS_UNAVAILABLE, INVENTORY_UNAVAILABLE, ORDER_NOT_FOUND, INTERNAL_ERROR]
+                 REQUEST_IN_PROGRESS, RATE_LIMITED, REDIS_UNAVAILABLE, INVENTORY_UNAVAILABLE, ORDER_NOT_FOUND, INTERNAL_ERROR]
         message: { type: string }
         order_id: { type: string, format: uuid }
         request_id: { type: string }

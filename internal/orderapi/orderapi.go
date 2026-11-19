@@ -30,6 +30,7 @@ const (
 	CodeInvalidRequest       = "INVALID_REQUEST"
 	CodeRateLimited          = "RATE_LIMITED"
 	CodeKeyReused            = "IDEMPOTENCY_KEY_REUSED"
+	CodeInProgress           = "REQUEST_IN_PROGRESS"
 	CodeInventoryUnavailable = "INVENTORY_UNAVAILABLE"
 	CodeRedisUnavailable     = "REDIS_UNAVAILABLE" // the Order API's own Redis calls (idempotency, GET /orders/{id})
 	CodeOrderNotFound        = "ORDER_NOT_FOUND"
@@ -40,6 +41,10 @@ type Config struct {
 	RedisTimeout     time.Duration // per Redis call; past this we answer 503
 	InventoryTimeout time.Duration // per Inventory call
 	IdemTTL          time.Duration // how long an Idempotency-Key is remembered
+	// LockTTL bounds the in-flight lock if a request dies while holding it.
+	// It must outlast one Inventory call plus the Redis status check after a
+	// timeout, or a second request could call Inventory while the first still is.
+	LockTTL time.Duration
 }
 
 type Handler struct {
@@ -112,12 +117,24 @@ func (h *Handler) createOrder(c *gin.Context) {
 	defer rcancel()
 	reqHash := hashRequest(req)
 	candidate, _ := uuid.NewV7() // time-ordered: friendlier to the Postgres primary-key index
-	claim, err := h.store.ClaimKey(rctx, req.UserID, idemKey, candidate.String(), reqHash, h.cfg.IdemTTL)
+	token := candidate.String()  // unique per request, so it doubles as the lock token
+	claim, err := h.store.ClaimKey(rctx, req.UserID, idemKey, candidate.String(), reqHash, token, h.cfg.IdemTTL, h.cfg.LockTTL)
 	if err != nil {
 		h.redisUnavailable(c, err)
 		return
 	}
 	orderID := claim.OrderID
+	if claim.Lock == LockHeld {
+		// Released on every way out of this handler. Its own context: the
+		// request's may already be cancelled or past the Redis timeout.
+		defer func() {
+			uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.cfg.RedisTimeout)
+			defer cancel()
+			if err := h.store.ReleaseLock(uctx, req.UserID, idemKey, token); err != nil {
+				h.warn(c, "in-flight lock release failed; it will expire", orderID, err)
+			}
+		}()
+	}
 
 	// 3b. Key seen before ("check status in redis"): answer from what we know.
 	if !claim.IsNew {
@@ -128,6 +145,14 @@ func (h *Handler) createOrder(c *gin.Context) {
 		}
 		if claim.Result != "" { // rejected before: same answer, Inventory not called
 			h.rejected(c, claim.Result, orderID)
+			return
+		}
+		if claim.Lock == LockBusy {
+			// Another request with this key is calling Inventory now. Letting
+			// this one through too could make Inventory publish for one and
+			// roll back for the other at the same time: an oversell.
+			c.Header("Retry-After", "1")
+			h.fail(c, http.StatusConflict, CodeInProgress, "a request with this Idempotency-Key is still being processed; retry later with the same key", orderID, "in_progress")
 			return
 		}
 		st, err := h.store.OrderStatus(rctx, orderID)

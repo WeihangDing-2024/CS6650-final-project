@@ -20,6 +20,10 @@ import (
 // user so two users' clients can't collide on the same key.
 func IdemKey(userID, idemKey string) string { return "idem:" + userID + ":" + idemKey }
 
+// InflightKey: the in-flight lock for one Idempotency-Key (STRING, expires in
+// seconds). Held while a request with that key is calling Inventory.
+func InflightKey(userID, idemKey string) string { return "inflight:" + userID + ":" + idemKey }
+
 // RateKey: one window of the global (RATE_LIMIT_MODE=redis) rate limiter.
 func RateKey(window string) string { return "ratelimit:" + window }
 
@@ -62,10 +66,22 @@ func (s *Store) Warmup(ctx context.Context) error {
 	if err := claimScript.Load(ctx, s.RDB).Err(); err != nil {
 		return err
 	}
-	return rememberScript.Load(ctx, s.RDB).Err()
+	if err := rememberScript.Load(ctx, s.RDB).Err(); err != nil {
+		return err
+	}
+	return releaseScript.Load(ctx, s.RDB).Err()
 }
 
 // ---- idempotency -----------------------------------------------------------
+
+// Lock is the in-flight lock state claim.lua reports.
+type Lock int
+
+const (
+	LockNotNeeded Lock = 0  // answered without Inventory (422 or a remembered rejection)
+	LockHeld      Lock = 1  // this request holds the lock; release it with ReleaseLock
+	LockBusy      Lock = -1 // another request with this key is calling Inventory
+)
 
 // Claim is what an idempotency key is bound to.
 type Claim struct {
@@ -73,27 +89,44 @@ type Claim struct {
 	IsNew   bool   // true: this request is the first to use the key
 	ReqHash string // fingerprint of the first request's body
 	Result  string // remembered rejection error_code, "" if none
+	Lock    Lock
 }
 
-// ClaimKey binds (userID, idemKey) to candidateID if the key is new;
-// otherwise returns what the key was bound to before. One atomic call.
-func (s *Store) ClaimKey(ctx context.Context, userID, idemKey, candidateID, reqHash string, ttl time.Duration) (Claim, error) {
+// ClaimKey binds (userID, idemKey) to candidateID if the key is new, otherwise
+// returns what the key was bound to before; and, when the request may need
+// Inventory, takes the in-flight lock with token. One atomic call.
+func (s *Store) ClaimKey(ctx context.Context, userID, idemKey, candidateID, reqHash, token string, ttl, lockTTL time.Duration) (Claim, error) {
 	res, err := claimScript.Run(ctx, s.RDB,
-		[]string{IdemKey(userID, idemKey)},
-		candidateID, reqHash, time.Now().UnixMilli(), int(ttl.Seconds()),
+		[]string{IdemKey(userID, idemKey), InflightKey(userID, idemKey)},
+		candidateID, reqHash, time.Now().UnixMilli(), int(ttl.Seconds()), token, lockTTL.Milliseconds(),
 	).Slice()
 	if err != nil {
 		return Claim{}, err
 	}
-	if len(res) != 4 {
+	if len(res) != 5 {
 		return Claim{}, errors.New("claim.lua: unexpected reply")
 	}
 	isNew, _ := res[0].(int64)
-	c := Claim{IsNew: isNew == 1}
+	lock, _ := res[4].(int64)
+	c := Claim{IsNew: isNew == 1, Lock: Lock(lock)}
 	c.OrderID, _ = res[1].(string)
 	c.ReqHash, _ = res[2].(string)
 	c.Result, _ = res[3].(string)
 	return c, nil
+}
+
+// releaseScript deletes the lock only if it still holds our token. If our lock
+// expired and another request took it, a plain DEL would remove theirs.
+var releaseScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0`)
+
+// ReleaseLock frees the in-flight lock taken by ClaimKey with token. Best
+// effort: if it fails, the lock simply expires after its TTL.
+func (s *Store) ReleaseLock(ctx context.Context, userID, idemKey, token string) error {
+	return releaseScript.Run(ctx, s.RDB, []string{InflightKey(userID, idemKey)}, token).Err()
 }
 
 // rememberScript sets the result only if the record still exists. A plain HSET
