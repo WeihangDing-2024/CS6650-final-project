@@ -4,6 +4,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -26,11 +27,15 @@ type Consumer struct {
 	Conn        *amqp.Connection
 	Handler     *Handler
 	Concurrency int
-	OpTimeout   time.Duration // per message: Postgres + Redis, and waiting for a retry confirm
+	OpTimeout   time.Duration // per message: Postgres + Redis; separately, again for a retry copy and its confirm
 	Log         *slog.Logger
 
 	consume *amqp.Channel
 	publish *amqp.Channel
+
+	// Set by Run; tests replace them.
+	retry func(ctx context.Context, d amqp.Delivery, next int) error // publishRetry
+	stop  func()                                                     // ends Run: closes the connection
 }
 
 // Run consumes until the connection or channel closes, then returns an error.
@@ -56,6 +61,12 @@ func (c *Consumer) Run() error {
 	if err != nil {
 		return fmt.Errorf("consume %s: %w", MainQueue, err)
 	}
+	if c.retry == nil {
+		c.retry = c.publishRetry
+	}
+	if c.stop == nil {
+		c.stop = func() { _ = c.Conn.Close() }
+	}
 	c.Log.Info("consuming", "queue", MainQueue, "concurrency", c.Concurrency)
 
 	var wg sync.WaitGroup
@@ -77,22 +88,47 @@ func (c *Consumer) process(d amqp.Delivery) {
 	requestID, _ := d.Headers[RequestIDHeader].(string)
 
 	ctx, cancel := context.WithTimeout(context.Background(), c.OpTimeout)
-	defer cancel()
+	action := c.Handler.Handle(ctx, d.Body, retryCount, requestID)
+	cancel()
 
-	switch c.Handler.Handle(ctx, d.Body, retryCount, requestID) {
+	switch action {
 	case Ack:
 		c.must(d.Ack(false), "ack", d)
 	case DLQ:
 		c.must(d.Nack(false, false), "nack", d)
 	case Retry:
-		// Copy first, ack only after RabbitMQ confirms the copy. If the copy
-		// fails, leave the original unacked: it is redelivered when this
-		// process exits or the channel closes (mq-contract.md, 重试流程).
-		if err := c.publishRetry(ctx, d, retryCount+1); err != nil {
-			c.Log.Error("retry publish failed, original left unacked", "err", err, "request_id", requestID)
-			return
-		}
+		c.retryOrRequeue(d, retryCount, requestID)
+	}
+}
+
+// retryOrRequeue: copy first, ack the original only after RabbitMQ confirms
+// the copy (mq-contract.md, 重试流程).
+func (c *Consumer) retryOrRequeue(d amqp.Delivery, retryCount int, requestID string) {
+	// The copy gets a deadline of its own. The handler may have used all of
+	// its time (a Postgres that is down makes the insert wait until the
+	// deadline); a copy sent with that context fails at once.
+	ctx, cancel := context.WithTimeout(context.Background(), c.OpTimeout)
+	defer cancel()
+	err := c.retry(ctx, d, retryCount+1)
+	if err == nil {
 		c.must(d.Ack(false), "ack", d)
+		return
+	}
+	// No confirmed copy: put the original back on the main queue. Holding it
+	// unacked is not safe: RabbitMQ only redelivers it when the channel
+	// closes, and once `Concurrency` (= prefetch) messages are held, no new
+	// ones arrive and the Worker stops for good. If the copy did reach the
+	// retry queue after all, the extra message is a duplicate, which the
+	// Worker already handles.
+	c.Log.Error("retry publish failed, original requeued", "err", err, "request_id", requestID)
+	c.must(d.Nack(false, true), "nack requeue", d)
+
+	// A closed publish channel is never reopened, so every later copy would
+	// fail too and requeued messages would loop. End Run: the process exits
+	// and the container restarts with fresh channels.
+	if errors.Is(err, amqp.ErrClosed) {
+		c.Log.Error("publish channel closed, stopping the consumer")
+		c.stop()
 	}
 }
 
