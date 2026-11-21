@@ -1,0 +1,520 @@
+"""Run one experiment configuration end to end, following the run protocol
+(report Section 5), so every experiment is measured the same way:
+
+  1. reset Redis, Postgres and the queues, then seed the stock (scripts/seed.py)
+  2. record the start time and run Locust: buyers arrive on the configured
+     schedule; every answer the client gets, with its order_id, goes to
+     requests.csv
+  3. wait until the main and retry queues are empty
+  4. reconciliation (not built yet: it reads remaining stock through
+     Inventory, which has no read endpoint so far), then export Prometheus
+     metrics for the run window to CSV
+  5. repeat (default 3 times) and write the median and range
+
+Optional: [services] sets environment variables on the services for this
+configuration; [fault] stops or kills one service in the middle of each run.
+
+Usage (stack running: make up):
+  python harness/run_experiment.py experiments/smoke.toml [--repeats 1]
+
+Output, under results/<name>/<UTC start time>/:
+  config.toml            the config as run
+  meta.json              git commit, versions, container state
+  run-<i>/requests.csv   one row per HTTP attempt (columns: harness/locustfile.py)
+  run-<i>/rate.csv       per second: buyers planned vs sent, retries, in flight
+                         (estimated from timestamps), client wait (to check the
+                         load was actually applied)
+  run-<i>/load-<pid>.json  exact counts from each Locust process
+  run-<i>/locust_*.csv   Locust's own stats;  run-<i>/locust.log
+  run-<i>/metrics.csv    Prometheus, run window (columns: harness/export_metrics.py)
+  run-<i>/run.json       timestamps, fault events, drain time, per-run numbers
+  summary.csv            one row per run, then median / min / max
+"""
+
+import argparse
+import base64
+import csv
+import importlib.metadata
+import json
+import math
+import os
+import platform
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import expconfig  # noqa: E402
+import export_metrics  # noqa: E402
+import seed  # noqa: E402  (scripts/seed.py)
+
+MAIN_QUEUE, RETRY_QUEUE, DLQ = seed.QUEUES  # order.reserved, .retry, .dlq
+WORKER_URL = os.getenv("WORKER_URL", "http://localhost:8083")
+INVENTORY_ADDR = os.getenv("INVENTORY_ADDR", "localhost:8082")
+RECONCILIATION = "not run: waiting for Inventory's read-stock interface"
+# An attempt sent more than LATE_MS after it was due counts as late; when more
+# than LATE_SHARE of the attempts are late, the client, not the system, limited
+# the load and the run says so.
+LATE_MS = 100
+LATE_SHARE = 0.01
+
+
+def log(msg):
+    print(f"[run] {msg}", flush=True)
+
+
+# ---- docker compose ------------------------------------------------------------
+
+def compose(args, override=None):
+    cmd = ["docker", "compose"]
+    if override:
+        cmd += ["-f", str(ROOT / "docker-compose.yml"), "-f", str(override)]
+    subprocess.run(cmd + args, cwd=ROOT, check=True)
+
+
+def write_override(services, path):
+    """docker compose override that sets environment variables per service.
+    JSON is valid YAML, so compose reads it as is."""
+    doc = {"services": {svc: {"environment": {k: str(v) for k, v in env.items()}}
+                        for svc, env in services.items()}}
+    path.write_text(json.dumps(doc, indent=2) + "\n")
+
+
+# ---- reachability ------------------------------------------------------------
+
+def http_get(url, timeout=3, auth=False):
+    headers = {}
+    if auth:
+        token = base64.b64encode(f"{seed.RABBITMQ_USER}:{seed.RABBITMQ_PASSWORD}".encode()).decode()
+        headers["Authorization"] = f"Basic {token}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+        return json.loads(resp.read() or b"null")
+
+
+def reachable(fn):
+    try:
+        fn()
+        return True
+    except (OSError, urllib.error.URLError, ValueError):
+        return False
+
+
+def preflight(cfg):
+    host, port = INVENTORY_ADDR.rsplit(":", 1)
+    checks = {
+        f"Order API {cfg['host']}/healthz": lambda: http_get(cfg["host"] + "/healthz"),
+        f"Inventory {INVENTORY_ADDR} (port open)": lambda: socket.create_connection((host, int(port)), 3).close(),
+        f"Worker {WORKER_URL}/healthz": lambda: http_get(WORKER_URL + "/healthz"),
+        f"RabbitMQ API {seed.RABBITMQ_API}": lambda: http_get(seed.RABBITMQ_API + "/api/overview", auth=True),
+        f"Prometheus {export_metrics.PROMETHEUS_URL}": lambda: urllib.request.urlopen(
+            export_metrics.PROMETHEUS_URL + "/-/ready", timeout=3).close(),
+    }
+    down = [name for name, fn in checks.items() if not reachable(fn)]
+    if down:
+        sys.exit("not reachable: " + "; ".join(down) + "\nStart the stack with `make up`. If inventory exited at "
+                 "startup (RabbitMQ was not ready yet), run `make up` again.")
+    try:
+        targets = http_get(export_metrics.PROMETHEUS_URL + "/api/v1/targets")["data"]["activeTargets"]
+        bad = sorted(t["labels"]["job"] for t in targets if t["health"] != "up")
+        if bad:
+            log(f"WARNING: Prometheus cannot scrape {', '.join(bad)}; their metrics will be empty")
+    except Exception as e:
+        log(f"WARNING: could not read Prometheus targets: {e}")
+
+
+def queue_depth(name):
+    """Ready + unacked messages. Management stats refresh every ~5 s."""
+    q = http_get(f"{seed.RABBITMQ_API}/api/queues/%2F/{urllib.parse.quote(name, safe='')}", auth=True)
+    return q.get("messages", 0) or 0
+
+
+# ---- fault injection ---------------------------------------------------------
+
+class Fault(threading.Thread):
+    """Stop (or kill) one service at at_s and start it again duration_s later.
+    Skipped if the load ends before at_s."""
+
+    def __init__(self, spec, t0):
+        super().__init__(daemon=True)
+        self.spec, self.t0 = spec, t0
+        self.load_ended = threading.Event()
+        self.events = []  # (what, unix time)
+        self.down = False
+
+    def run(self):
+        s = self.spec
+        if self.load_ended.wait(max(0, self.t0 + s["at_s"] - time.time())):
+            self.events.append(("skipped: load ended before at_s", time.time()))
+            return
+        log(f"fault: {s['action']} {s['service']} for {s['duration_s']} s")
+        compose([s["action"], s["service"]])
+        self.down = True
+        self.events.append((f"{s['action']} {s['service']}", time.time()))
+        time.sleep(s["duration_s"])
+        self.restore()
+
+    def restore(self):
+        if self.down:
+            compose(["start", self.spec["service"]])
+            self.down = False
+            self.events.append((f"start {self.spec['service']}", time.time()))
+            log(f"fault: started {self.spec['service']} again")
+
+
+# ---- one run -----------------------------------------------------------------
+
+def run_locust(cfg, cfg_path, run_dir, tag):
+    # When the shape ends, buyers in the middle of a purchase finish it (all
+    # attempts) instead of being cut off: a request cut off in flight can still
+    # create an order on the server that the client never logged.
+    w = cfg["workload"]
+    stop_timeout = math.ceil(w["max_attempts"] * (w["timeout_s"] + w["backoff_s"])) + 1
+    cmd = [sys.executable, "-m", "locust", "-f", str(ROOT / "harness" / "locustfile.py"),
+           "--headless", "--only-summary", "--host", cfg["host"], "--stop-timeout", str(stop_timeout),
+           "--csv", str(run_dir / "locust"), "--exit-code-on-error", "0"]
+    if cfg["workload"]["processes"] > 1:
+        cmd += ["--processes", str(cfg["workload"]["processes"])]
+    env = {**os.environ, "LOADTEST_CONFIG": str(cfg_path), "LOADTEST_OUT": str(run_dir), "LOADTEST_RUN_TAG": tag}
+    # Every new connection looks up the host name. gevent's default lookup goes
+    # through a small thread pool whose answers wait behind everything else when
+    # the client is busy: measured locally, the first 1,000 requests of a spike
+    # had a median latency of 3.5 s instead of 0.13 s. A direct lookup is
+    # immediate for localhost or an IP address.
+    env.setdefault("GEVENT_RESOLVER", "block")
+    with open(run_dir / "locust.log", "w") as out:
+        p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            for line in p.stdout:
+                print(line, end="", flush=True)
+                out.write(line)
+            return p.wait()
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                p.wait()
+
+
+def wait_for_drain(timeout_s):
+    """Seconds until main + retry are empty (three zero readings in a row, 2 s
+    apart, so at least one management stats refresh falls inside), or None."""
+    start = time.time()
+    first_zero, zeros, last_print = None, 0, 0
+    while time.time() - start < timeout_s:
+        main, retry = queue_depth(MAIN_QUEUE), queue_depth(RETRY_QUEUE)
+        if main + retry == 0:
+            first_zero = first_zero or time.time()
+            zeros += 1
+            if zeros >= 3:
+                return first_zero - start
+        else:
+            first_zero, zeros = None, 0
+            if time.time() - last_print >= 10:
+                log(f"draining: main={main} retry={retry} dlq={queue_depth(DLQ)} ({time.time() - start:.0f} s)")
+                last_print = time.time()
+        time.sleep(2)
+    return None
+
+
+def one_run(cfg, cfg_path, out_dir, i):
+    run_dir = out_dir / f"run-{i}"
+    run_dir.mkdir(parents=True)
+    tag = f"r{i}-{uuid.uuid4().hex[:6]}"
+
+    log(f"run {i}/{cfg['repeats']}: reset and seed ({cfg['stock']['skus']} sku x {cfg['stock']['per_sku']})")
+    skus = seed.sku_ids(cfg["stock"]["skus"])
+    seed.purge_queues()
+    seed.reset_postgres(skus, cfg["stock"]["per_sku"])
+    seed.reset_redis(skus, cfg["stock"]["per_sku"])
+
+    t0 = time.time()
+    fault = Fault(cfg["fault"], t0) if cfg["fault"] else None
+    if fault:
+        fault.start()
+    try:
+        log(f"run {i}: load ({cfg['shape']['kind']}: buyers arrive for {expconfig.planned_duration_s(cfg)} s, "
+            f"then the run waits for the last ones to finish)")
+        run_locust(cfg, cfg_path, run_dir, tag)
+        t_load_end = time.time()
+        if fault:
+            fault.load_ended.set()
+            fault.join()  # a stopped service comes back at its planned time
+    finally:
+        if fault:
+            fault.restore()
+
+    log(f"run {i}: waiting for the main and retry queues to empty (timeout {cfg['drain']['timeout_s']} s)")
+    drain_s = wait_for_drain(cfg["drain"]["timeout_s"])
+    t_drained = time.time()
+    dlq_end = queue_depth(DLQ)
+    log(f"run {i}: " + (f"drained {drain_s:.0f} s after the load ended" if drain_s is not None
+                         else "queues did NOT empty before the timeout") + f"; dlq={dlq_end}")
+
+    time.sleep(10)  # let Prometheus scrape the end of the window
+    t_end = time.time()
+    counts = export_metrics.export(t0 - 15, t_end, run_dir / "metrics.csv",
+                                   extra=cfg["metrics"]["extra"], step=cfg["metrics"]["step_s"], t0=t0)
+    empty = sorted(k for k, n in counts.items() if n == 0)
+    if empty:
+        log(f"run {i}: no Prometheus data for {', '.join(empty)}")
+
+    requests = read_requests(run_dir)
+    start = schedule_start(requests)
+    if start is not None:
+        write_rate(requests, cfg, start, run_dir / "rate.csv")
+    numbers = client_numbers(run_dir, requests, cfg, start)
+    warnings = load_warnings(numbers)
+    for w in warnings:
+        log(f"run {i}: WARNING: {w}")
+    row = {"run": i, **numbers, "load_s": round(t_load_end - t0, 1),
+           "drain_s": None if drain_s is None else round(drain_s, 1), "dlq_end": dlq_end,
+           **queue_peaks(run_dir / "metrics.csv")}
+    row["req_per_s"] = round(row["requests"] / row["load_s"], 1) if row["load_s"] else 0
+    (run_dir / "run.json").write_text(json.dumps({
+        "tag": tag, "t_start": t0, "t_load_end": t_load_end, "t_drained": t_drained, "t_export_end": t_end,
+        "fault_events": [{"what": w, "t": t, "t_rel_s": round(t - t0, 1)} for w, t in (fault.events if fault else [])],
+        "drain_timed_out": drain_s is None, "reconciliation": RECONCILIATION, "warnings": warnings,
+        "numbers": row,
+    }, indent=2) + "\n")
+    return row
+
+
+# ---- numbers -----------------------------------------------------------------
+
+def read_requests(run_dir):
+    rows = []
+    for path in sorted(run_dir.glob("requests*.csv")):
+        with open(path, newline="") as f:
+            rows.extend(csv.DictReader(f))
+    return rows
+
+
+def schedule_start(rows):
+    """When the first buyer was due (Unix s): the t = 0 of the arrival schedule."""
+    due = [float(r["ts"]) - float(r["wait_ms"]) / 1000 for r in rows if r["attempt"] == "1"]
+    return min(due) if due else None
+
+
+def client_numbers(run_dir, rows, cfg, start):
+    """Counts, latency and client wait from what the client saw (requests*.csv)."""
+    outcomes, statuses, latencies, waits = Counter(), Counter(), [], []
+    retries = no_connection = 0
+    for r in rows:
+        retries += r["attempt"] != "1"
+        no_connection += r["error_code"] == "CONNECTION_ERROR"
+        statuses[r["http_status"]] += 1
+        latencies.append(float(r["latency_ms"]))
+        waits.append(float(r["wait_ms"]))
+        if r["final"] == "1":
+            outcomes[r["buyer_outcome"]] += 1
+    latencies.sort()
+    waits.sort()
+    out = {"buyers": sum(outcomes.values())}
+    for k in ("accepted", "sold_out", "limit_exceeded", "sku_not_found", "gave_up", "error"):
+        out[k] = outcomes.get(k, 0)
+    out.update(requests=len(rows), retries=retries,
+               client_p50_ms=percentile(latencies, 50), client_p99_ms=percentile(latencies, 99))
+    out.update(new_buyer_rates(rows, cfg, start))
+    out.update(max_in_flight=max_in_flight(run_dir, rows, start), late_attempts=sum(w > LATE_MS for w in waits),
+               p99_wait_ms=percentile(waits, 99), no_connection=no_connection)
+    out.update({f"http_{s}": n for s, n in sorted(statuses.items())})
+    return out
+
+
+def new_buyer_rates(rows, cfg, start):
+    """New buyers actually sent per second: over the arrival window (soak), per
+    step (step), or until the last one was sent (spike). Compare with the config."""
+    sent = [float(r["ts"]) - start for r in rows if r["attempt"] == "1"]
+    if not sent:
+        return {}
+    s = cfg["shape"]
+    if s["kind"] == "spike":
+        return {"new_per_s": round(len(sent) / max(sent), 1) if max(sent) > 0 else None}
+    if s["kind"] == "soak":
+        return {"new_per_s": round(sum(t < s["duration_s"] for t in sent) / s["duration_s"], 1)}
+    out = {}
+    for k in range(s["steps"]):
+        lo = k * s["step_s"]
+        out[f"step{k + 1}_new_per_s"] = round(sum(lo <= t < lo + s["step_s"] for t in sent) / s["step_s"], 1)
+    return out
+
+
+def max_in_flight(run_dir, rows, start):
+    """Most requests in flight at once in one Locust process (compare with
+    workload.max_in_flight), counted exactly by the process itself; estimated
+    from requests.csv if a process did not finish normally."""
+    counts = [json.loads(p.read_text())["max_in_flight"] for p in run_dir.glob("load-*.json")]
+    return max(counts) if counts else in_flight(rows, start or 0)[0]
+
+
+def in_flight(rows, start):
+    """(highest number of requests in flight at once, {second: highest in that second})."""
+    events = []
+    for r in rows:
+        t = float(r["ts"])
+        events += [(t, 1), (t + float(r["latency_ms"]) / 1000, -1)]
+    events.sort()  # at the same instant, an answer (-1) comes before a send (+1)
+    level = peak = 0
+    by_second, level_at_end = {}, {}
+    for t, d in events:
+        level += d
+        peak = max(peak, level)
+        sec = int(t - start)
+        by_second[sec] = max(by_second.get(sec, 0), level)
+        level_at_end[sec] = level
+    # A second with no sends or answers still has the requests left from before.
+    carried = 0
+    for sec in range(0, max(by_second, default=-1) + 1):
+        by_second[sec] = max(by_second.get(sec, 0), carried)
+        carried = level_at_end.get(sec, carried)
+    return peak, by_second
+
+
+def write_rate(rows, cfg, start, path):
+    planned = Counter(int(t) for t in expconfig.arrival_offsets(cfg))
+    new, retry, wait = Counter(), Counter(), {}
+    for r in rows:
+        sec = int(float(r["ts"]) - start)
+        (new if r["attempt"] == "1" else retry)[sec] += 1
+        wait[sec] = max(wait.get(sec, 0.0), float(r["wait_ms"]))
+    _, flying = in_flight(rows, start)
+    last = max(max(planned, default=0), max(new, default=0), max(retry, default=0))
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["t_s", "planned_new", "sent_new", "sent_retry", "max_in_flight", "max_wait_ms"])
+        for sec in range(last + 1):
+            w.writerow([sec, planned[sec], new[sec], retry[sec], flying.get(sec, 0), round(wait.get(sec, 0.0), 1)])
+
+
+def load_warnings(n):
+    out = []
+    if n["requests"] and n["late_attempts"] > LATE_SHARE * n["requests"]:
+        out.append(f"the load generator fell behind: {n['late_attempts']} of {n['requests']} requests were sent "
+                   f"more than {LATE_MS} ms late, so the load applied was lower than configured "
+                   f"(rate.csv shows when); client latencies then include time the busy client "
+                   f"took to read answers, so compare with the Order API's own latency in metrics.csv")
+    if n["no_connection"]:
+        out.append(f"{n['no_connection']} requests got no connection: the Order API was down, "
+                   f"or the client ran out of connections or ports")
+    return out
+
+
+def percentile(sorted_values, p):
+    if not sorted_values:
+        return None
+    # nearest rank: the smallest value with at least p% of values at or below it
+    k = max(0, min(len(sorted_values) - 1, math.ceil(p / 100 * len(sorted_values)) - 1))
+    return round(sorted_values[k], 1)
+
+
+def queue_peaks(metrics_csv):
+    peaks = {f"peak_{q}": 0 for q in ("main_queue", "retry_queue")}
+    names = {f"queue={MAIN_QUEUE}": "peak_main_queue", f"queue={RETRY_QUEUE}": "peak_retry_queue"}
+    with open(metrics_csv, newline="") as f:
+        for r in csv.DictReader(f):
+            # metrics.csv starts 15 s before the run; peaks count from t = 0 only
+            if r["metric"] == "queue_messages" and r["series"] in names and float(r["t_rel_s"]) >= 0:
+                key = names[r["series"]]
+                peaks[key] = max(peaks[key], int(float(r["value"])))
+    return peaks
+
+
+def write_summary(rows, path):
+    cols = list(dict.fromkeys(k for r in rows for k in r))
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+        for label, fn in (("median", statistics.median), ("min", min), ("max", max)):
+            agg = {"run": label}
+            for c in cols[1:]:
+                vals = [r.get(c) or 0 for r in rows if not (c == "drain_s" and r.get(c) is None)]
+                agg[c] = _tidy(fn(vals)) if vals else None
+            w.writerow(agg)
+
+
+def _tidy(x):
+    x = round(x, 1)
+    return int(x) if float(x).is_integer() else x
+
+
+def meta(cfg):
+    def out(cmd):
+        try:
+            return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30).stdout.strip()
+        except Exception as e:
+            return f"error: {e}"
+    return {
+        "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "git_commit": out(["git", "rev-parse", "HEAD"]),
+        "git_dirty": bool(out(["git", "status", "--porcelain"])),
+        "python": platform.python_version(),
+        # not `import locust`: that would gevent-patch this process, threads included
+        "locust": importlib.metadata.version("locust"),
+        "host_os": platform.platform(),
+        "containers": out(["docker", "compose", "ps", "--format", "json"]),
+        "config": cfg,
+    }
+
+
+# ---- main --------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("config", help="experiments/<name>.toml")
+    ap.add_argument("--repeats", type=int, help="override the config's repeats (e.g. 1 for a quick try)")
+    args = ap.parse_args()
+
+    cfg = expconfig.load(args.config)
+    if args.repeats:
+        cfg["repeats"] = args.repeats
+    out_dir = ROOT / "results" / cfg["name"] / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir.mkdir(parents=True)
+    cfg_path = out_dir / "config.toml"
+    shutil.copyfile(args.config, cfg_path)
+    log(f"{cfg['name']}: {cfg['repeats']} run(s) -> {out_dir.relative_to(ROOT)}")
+
+    preflight(cfg)
+    override = None
+    if cfg["services"]:
+        override = out_dir / "compose.override.yml"
+        write_override(cfg["services"], override)
+        log(f"service settings for this experiment: {cfg['services']}")
+        compose(["up", "-d", "--wait"], override)
+    (out_dir / "meta.json").write_text(json.dumps(meta(cfg), indent=2) + "\n")
+
+    rows = []
+    try:
+        for i in range(1, cfg["repeats"] + 1):
+            rows.append(one_run(cfg, cfg_path, out_dir, i))
+            r = rows[-1]
+            log(f"run {i}: buyers={r['buyers']} accepted={r['accepted']} sold_out={r['sold_out']} "
+                f"gave_up={r['gave_up']} error={r['error']} requests={r['requests']} ({r['req_per_s']}/s) "
+                f"p99={r['client_p99_ms']} ms max_in_flight={r['max_in_flight']} late={r['late_attempts']} "
+                f"drain={r['drain_s']} s peak_main_queue={r['peak_main_queue']}")
+            if i < cfg["repeats"]:
+                time.sleep(cfg["cooldown_s"])
+    finally:
+        if rows:
+            write_summary(rows, out_dir / "summary.csv")
+        if override:
+            log("restoring the default service settings")
+            compose(["up", "-d", "--wait"])
+    log(f"done: {out_dir.relative_to(ROOT)}/summary.csv  (reconciliation {RECONCILIATION})")
+
+
+if __name__ == "__main__":
+    main()
