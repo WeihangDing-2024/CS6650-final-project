@@ -4,13 +4,13 @@ package inventory
 
 import (
 	"errors"
-	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
 	"flashsale/internal/messages"
+	"flashsale/internal/platform"
 )
 
 // Error codes shared with the callers (design_docs/inventory-api.md).
@@ -74,7 +74,7 @@ func (s *Service) reserve(c *gin.Context) {
 	// 2. Deduct stock in Redis (atomic Lua script).
 	res, err := s.reserveStock(ctx, req)
 	if err != nil {
-		log.Printf("reserve.lua failed: order_id=%s err=%v", req.OrderID, err)
+		platform.Logger(c).Warn("reserve.lua failed", "order_id", req.OrderID, "err", err)
 		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "redis unavailable, retry with the same order_id")
 		return
 	}
@@ -92,7 +92,7 @@ func (s *Service) reserve(c *gin.Context) {
 	case resultOK, resultAlreadyReserved:
 		// Continue below.
 	default:
-		log.Printf("reserve.lua returned unknown result %q: order_id=%s", res.Result, req.OrderID)
+		platform.Logger(c).Error("reserve.lua returned unknown result", "order_id", req.OrderID, "result", res.Result)
 		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "unexpected reply from redis")
 		return
 	}
@@ -108,7 +108,7 @@ func (s *Service) reserve(c *gin.Context) {
 		ReservedAt: res.ReservedAt,
 	}
 	if err := s.pub.PublishOrderReserved(ctx, msg); err != nil {
-		log.Printf("publish OrderReserved failed: order_id=%s result=%s err=%v", req.OrderID, res.Result, err)
+		platform.Logger(c).Warn("publish OrderReserved failed", "order_id", req.OrderID, "result", res.Result, "err", err)
 		if errors.Is(err, ErrMQTimeout) {
 			// The message may be queued: keep the stock deducted.
 			fail(c, http.StatusServiceUnavailable, CodeMQTimeout, "no confirm from mq in time, retry with the same order_id")

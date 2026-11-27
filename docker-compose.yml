@@ -27,8 +27,8 @@ services:
       - ./infra/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - ./infra/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
       - rabbitmq-data:/var/lib/rabbitmq
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    healthcheck:   # check_port_connectivity also waits for the AMQP listener; ping passes ~7s before 5672 accepts connections
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -114,6 +114,7 @@ services:
       retries: 10
   inventory:
     build: { context: ., dockerfile: cmd/inventory/Dockerfile }
+    restart: on-failure   # exits when it cannot reach RabbitMQ at startup; restarting retries
     ports: ["8082:8082"]
     environment:
       REDIS_URL: redis://redis:6379/0
@@ -121,8 +122,8 @@ services:
     depends_on:
       redis: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
-    healthcheck:   # port check; can become GET /healthz once inventory uses internal/platform
-      test: ["CMD", "nc", "-z", "localhost", "8082"]
+    healthcheck:   # GET /healthz from the service template; wget ships with the alpine image
+      test: ["CMD", "wget", "-qO-", "http://localhost:8082/healthz"]
       interval: 5s
       timeout: 3s
       retries: 10
