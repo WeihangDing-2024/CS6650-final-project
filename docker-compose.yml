@@ -119,6 +119,8 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       AMQP_URL: amqp://guest:guest@rabbitmq:5672/   # same variable name as the worker
+      INVENTORY_STRATEGY: ${INVENTORY_STRATEGY:-lua}   # lua / naive (design_docs/inventory-api.md)
+      NAIVE_DELAY: ${NAIVE_DELAY:-0s}                  # naive only: widens the race window, e.g. 5ms
     depends_on:
       redis: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }

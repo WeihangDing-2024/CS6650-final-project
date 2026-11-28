@@ -42,3 +42,19 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
 - 有一种情况没人兜底：扣完库存后 Inventory 崩了，Order API 也没有重试。这时 `order:{order_id}` 会一直停在 `reserved`。这种订单留给对账脚本处理（owner: C）。
 
 `error_code` 的取值是全组共用的，需要和 A、C 确认。
+
+## 扣库存策略（实验用）
+
+环境变量 `INVENTORY_STRATEGY` 选择扣库存的方式，只改环境变量，不改代码：
+
+| 值 | 做法 | 并发时 |
+|---|---|---|
+| `lua`（默认） | `reserve.lua`：查重、限购、查库存、写入四步在一个脚本里原子执行 | 不会超卖 |
+| `naive` | 同样的四步，每一步是单独的 Redis 命令（`internal/inventory/naive.go`） | 会超卖：库存可能变成负数，同一个用户可能买到两件 |
+
+- 两种策略的接口、返回值、写的 key 完全一样，不并发时结果也一样（有测试保证）。所以实验结果的差别只来自"是否原子"。
+- `naive` 只是实验的对照组，不能用在正式环境。
+- 写错值（比如 `LUA`）时服务启动失败，避免悄悄跑成另一个实验。
+- `NAIVE_DELAY`（只对 `naive` 有效，默认 `0s`）：在"查库存"和"扣库存"之间停一下，人为加大竞争窗口。不加的话窗口只有两次 Redis 往返（本地不到 1 ms），请求必须几乎同时到达才会超卖；经过 Order API 限流后请求被摊平，就更难复现。实验里如果设了这个值，报告里要写明。
+- 用法：`INVENTORY_STRATEGY=naive NAIVE_DELAY=5ms docker compose up -d inventory`。启动日志里的 `config` 一行会打出当前的策略和 `naive_delay`。
+- 对账：两种策略都写 `buyers:{sku_id}` 和 `order:{order_id}`，所以都可以用"剩余库存 + 已卖出 = 初始库存"来检查。naive 超卖时，剩余库存是负数，已卖出的数量大于初始库存。

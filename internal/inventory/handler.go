@@ -5,6 +5,7 @@ package inventory
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
@@ -29,10 +30,19 @@ const (
 type Service struct {
 	rdb *redis.Client
 	pub Publisher
+	cfg Config
 }
 
-func New(rdb *redis.Client, pub Publisher) *Service {
-	return &Service{rdb: rdb, pub: pub}
+// Config selects how stock is deducted.
+type Config struct {
+	Strategy Strategy
+	// NaiveDelay is a pause between the stock check and the DECR in the naive
+	// strategy, to widen the race window in experiments. Ignored by lua.
+	NaiveDelay time.Duration
+}
+
+func New(rdb *redis.Client, pub Publisher, cfg Config) *Service {
+	return &Service{rdb: rdb, pub: pub, cfg: cfg}
 }
 
 // Routes registers Inventory's endpoints on r.
@@ -71,7 +81,7 @@ func (s *Service) reserve(c *gin.Context) {
 		return
 	}
 
-	// 2. Deduct stock in Redis (atomic Lua script).
+	// 2. Deduct stock in Redis (reserve.lua, or the naive baseline).
 	res, err := s.reserveStock(ctx, req)
 	if err != nil {
 		platform.Logger(c).Warn("reserve.lua failed", "order_id", req.OrderID, "err", err)

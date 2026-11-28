@@ -41,6 +41,12 @@ func setup(t *testing.T, stock string) (*miniredis.Miniredis, *gin.Engine) {
 
 func setupWithPub(t *testing.T, stock string, pub Publisher) (*miniredis.Miniredis, *gin.Engine) {
 	t.Helper()
+	return setupConfig(t, stock, pub, Config{Strategy: StrategyLua})
+}
+
+// setupConfig is setupWithPub with a chosen deduction config.
+func setupConfig(t *testing.T, stock string, pub Publisher, cfg Config) (*miniredis.Miniredis, *gin.Engine) {
+	t.Helper()
 	mr := miniredis.RunT(t) // stopped automatically when the test ends
 	if err := mr.Set(stockKey("sku-1"), stock); err != nil {
 		t.Fatal(err)
@@ -50,7 +56,7 @@ func setupWithPub(t *testing.T, stock string, pub Publisher) (*miniredis.Minired
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	New(rdb, pub).Routes(r)
+	New(rdb, pub, cfg).Routes(r)
 	return mr, r
 }
 

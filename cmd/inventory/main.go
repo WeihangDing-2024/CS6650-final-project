@@ -13,6 +13,10 @@
 //	AMQP_URL            default amqp://guest:guest@localhost:5672/
 //	MQ_CONFIRM_TIMEOUT  how long to wait for RabbitMQ's confirm, default 1s.
 //	                    Must stay below the Order API's INVENTORY_TIMEOUT.
+//	INVENTORY_STRATEGY  lua (default, atomic) or naive (non-atomic baseline that
+//	                    oversells, for the stock-deduction experiment)
+//	NAIVE_DELAY         naive only: pause between the stock check and the DECR,
+//	                    to widen the race window, default 0 (e.g. "5ms")
 package main
 
 import (
@@ -32,6 +36,13 @@ func main() {
 	fail := func(msg string, err error) { log.Error(msg, "err", err); os.Exit(1) }
 
 	confirmTimeout := platform.EnvDuration("MQ_CONFIRM_TIMEOUT", time.Second)
+
+	// A wrong value would silently run a different experiment, so stop here.
+	strategy, err := inventory.ParseStrategy(platform.Env("INVENTORY_STRATEGY", string(inventory.StrategyLua)))
+	if err != nil {
+		fail("bad INVENTORY_STRATEGY", err)
+	}
+	cfg := inventory.Config{Strategy: strategy, NaiveDelay: platform.EnvDuration("NAIVE_DELAY", 0)}
 
 	// Redis client. It holds a connection pool shared by all requests and
 	// reconnects on its own if Redis restarts.
@@ -57,8 +68,9 @@ func main() {
 		fail("rabbitmq", err)
 	}
 
-	inventory.New(rdb, pub).Routes(srv.Router)
-	log.Info("config", "redis", opts.Addr, "mq_confirm_timeout", confirmTimeout.String())
+	inventory.New(rdb, pub, cfg).Routes(srv.Router)
+	log.Info("config", "redis", opts.Addr, "strategy", cfg.Strategy, "naive_delay", cfg.NaiveDelay.String(),
+		"mq_confirm_timeout", confirmTimeout.String())
 
 	// Run blocks until SIGTERM and drains in-flight requests first, so their
 	// publishes finish before the RabbitMQ connection is closed.
