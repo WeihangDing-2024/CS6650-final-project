@@ -12,12 +12,12 @@ import (
 )
 
 func TestParseStrategy(t *testing.T) {
-	for _, s := range []string{"lua", "naive"} {
+	for _, s := range []string{"lua", "naive", "db-lock", "db-optimistic"} {
 		if got, err := ParseStrategy(s); err != nil || string(got) != s {
 			t.Errorf("ParseStrategy(%q) = %q, %v", s, got, err)
 		}
 	}
-	for _, s := range []string{"", "LUA", "atomic"} {
+	for _, s := range []string{"", "LUA", "atomic", "db"} {
 		if _, err := ParseStrategy(s); err == nil {
 			t.Errorf("ParseStrategy(%q) succeeded, want an error", s)
 		}
@@ -30,8 +30,8 @@ type step struct {
 	want                   int
 }
 
-// Without concurrency the naive strategy must behave exactly like reserve.lua,
-// so the experiment compares atomicity only, nothing else.
+// Without concurrency every strategy must behave exactly like reserve.lua, so
+// the experiment compares only where the stock lives and how it is kept atomic.
 func TestStrategiesAgreeSequentially(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -68,10 +68,16 @@ func TestStrategiesAgreeSequentially(t *testing.T) {
 			steps:     []step{{order1, "alice", "sku-404", http.StatusNotFound}},
 			wantStock: "10"},
 	}
-	for _, strategy := range []Strategy{StrategyLua, StrategyNaive} {
+	for _, strategy := range []Strategy{StrategyLua, StrategyNaive, StrategyDBLock, StrategyDBOptimistic} {
 		for _, tc := range cases {
 			t.Run(string(strategy)+"/"+tc.name, func(t *testing.T) {
-				mr, r := setupConfig(t, tc.stock, &fakePublisher{}, Config{Strategy: strategy})
+				cfg := Config{Strategy: strategy}
+				var db *fakeDB
+				if strategy.UsesPostgres() {
+					db = newFakeDB(tc.stock)
+					cfg.DB = db
+				}
+				mr, r := setupConfig(t, tc.stock, &fakePublisher{}, cfg)
 				if tc.prepare != nil {
 					tc.prepare(mr)
 				}
@@ -80,7 +86,11 @@ func TestStrategiesAgreeSequentially(t *testing.T) {
 						t.Fatalf("request %d: status = %d, want %d; body = %s", i+1, w.Code, s.want, w.Body)
 					}
 				}
-				if got, _ := mr.Get(stockKey("sku-1")); got != tc.wantStock {
+				got, _ := mr.Get(stockKey("sku-1"))
+				if db != nil {
+					got = strconv.Itoa(db.get("sku-1"))
+				}
+				if got != tc.wantStock {
 					t.Errorf("stock = %s, want %s", got, tc.wantStock)
 				}
 			})

@@ -29,6 +29,8 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
 | 503 | 发 MQ 明确失败。这次新扣的库存已回滚；如果是"已扣过"的单补发失败，不回滚。可以重试 | `{"error_code": "MQ_UNAVAILABLE", ...}` |
 | 503 | 等 MQ 确认超时，**没有回滚**，可以重试 | `{"error_code": "MQ_TIMEOUT", ...}` |
 | 503 | Redis 不可用 | `{"error_code": "REDIS_UNAVAILABLE", ...}` |
+| 503 | Postgres 不可用（只在数据库策略下） | `{"error_code": "DB_UNAVAILABLE", ...}` |
+| 503 | 乐观锁连续冲突，重试次数用完，没有扣库存（只在 `db-optimistic` 下） | `{"error_code": "TOO_MANY_CONFLICTS", ...}` |
 
 调用方怎么处理：
 - 201 和 200 都算成功
@@ -39,7 +41,7 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
 
 - **幂等**：同一个 order_id 不管请求几次，库存只扣一次。
 - **已扣过也要补发 MQ**：Lua 返回"已扣过"时，Inventory 分不出上一次的 MQ 到底发出去没有，所以要再发一次。MQ 消息是**至少一次投递**，Worker 必须按 order_id 去重（owner: C）。
-- **回滚**：发 MQ 明确失败、并且库存是这次调用扣的，才回滚（`release.lua`，条件见 [redis-keys.md](redis-keys.md) 的「回滚」一节）。等 MQ 确认超时不回滚。回滚不受调用方超时影响：Order API 已经断开时，回滚照样执行。
+- **回滚**：发 MQ 明确失败、并且库存是这次调用扣的，才回滚（`release.lua`，条件见 [redis-keys.md](redis-keys.md) 的「回滚」一节）。数据库策略下，`release.lua` 先把订单改成 `released`，再把这一件还给 Postgres。等 MQ 确认超时不回滚。回滚不受调用方超时影响：Order API 已经断开时，回滚照样执行。
 - **已知风险**：同一个 order_id 的两个请求同时到达 Inventory 时，可能一个补发 MQ 成功、另一个发送失败并回滚，结果队列里有消息，库存却被还回去了。Order API 的处理中锁（`inflight:`）能挡住大部分情况；Order API 先超时释放锁的情况见 #19。
 - 有一种情况没人兜底：扣完库存后 Inventory 崩了，Order API 也没有重试。这时 `order:{order_id}` 会一直停在 `reserved`。这种订单留给对账脚本处理（owner: C）。
 
@@ -53,11 +55,22 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
 |---|---|---|
 | `lua`（默认） | `reserve.lua`：查重、限购、查库存、写入四步在一个脚本里原子执行 | 不会超卖 |
 | `naive` | 同样的四步，每一步是单独的 Redis 命令（`internal/inventory/naive.go`） | 会超卖：库存可能变成负数，同一个用户可能买到两件 |
+| `db-lock` | 库存计数放在 Postgres `inventory.stock`，事务里 `SELECT … FOR UPDATE` 锁住这一行再扣 | 不会超卖；同一个 sku 的请求在行锁上排队 |
+| `db-optimistic` | 库存计数放在 Postgres，`UPDATE … WHERE version = $v`，被别人抢先就重新读再试，最多 `OPTIMISTIC_MAX_RETRIES` 次 | 不会超卖；冲突多时请求要重试，次数用完返回 503 `TOO_MANY_CONFLICTS` |
 
-- 两种策略的接口、返回值、写的 key 完全一样，不并发时结果也一样（有测试保证）。所以实验结果的差别只来自"是否原子"。
+- 所有策略的接口、返回值完全一样，不并发时结果也一样（有测试保证）。所以实验结果的差别只来自"库存放在哪、怎么保证原子"。
+- **数据库策略只把库存计数放进 Postgres**，幂等检查、限购、订单状态仍然在 Redis（Order API 和 Worker 都读 Redis 的 `order:{order_id}`）。流程（`internal/inventory/db.go`）：
+  1. Redis：这单已经扣过 → 返回"已扣过"
+  2. Redis：`SADD buyers:{sku_id} user_id`，返回 0 说明已经买过 → 超出限购。用 `SADD` 的返回值占位，限购检查本身是原子的
+  3. Postgres：扣一件（行锁或乐观锁）。售罄、sku 不存在或出错时，`SREM` 撤回第 2 步的占位
+  4. Redis：写 `order:{order_id}`。失败时把这一件还给 Postgres，并撤回占位
+  
+  扣库存跨了 Redis 和 Postgres 两个地方，所以中途失败要手动撤回前面的步骤。撤回本身失败时只打日志：最坏的结果是一个用户被挡住、或者少卖一件，不会超卖。数据库策略下 Redis 的 `stock:{sku_id}` 不再使用，停在 seed 写入的值。
+- 数据库策略的配置：`POSTGRES_DSN`（和 Worker 同名）、`POSTGRES_MAX_CONNS`（连接池大小，默认 20；行锁下等锁的请求会一直占着连接，所以它也限制了并发数）、`OPTIMISTIC_MAX_RETRIES`（默认 10）。
+- 乐观锁的冲突情况看 metric：`inventory_optimistic_retries_total`（重试次数）、`inventory_optimistic_exhausted_total`（重试用完放弃的请求数）。
 - `naive` 只是实验的对照组，不能用在正式环境。
 - 写错值（比如 `LUA`）时服务启动失败，避免悄悄跑成另一个实验。
 - `NAIVE_DELAY`（只对 `naive` 有效，默认 `0s`）：在"查库存"和"扣库存"之间停一下，人为加大竞争窗口。不加的话窗口只有两次 Redis 往返（本地不到 1 ms），请求必须几乎同时到达才会超卖；经过 Order API 限流后请求被摊平，就更难复现。实验里如果设了这个值，报告里要写明。
-- 用法：`INVENTORY_STRATEGY=naive NAIVE_DELAY=5ms docker compose up -d inventory`。启动日志里的 `config` 一行会打出当前的策略和 `naive_delay`。
+- 用法：`INVENTORY_STRATEGY=naive NAIVE_DELAY=5ms docker compose up -d inventory`，或者 `INVENTORY_STRATEGY=db-lock docker compose up -d inventory`。启动日志里的 `config` 一行会打出当前的策略。
 - 对账：两种策略都写 `buyers:{sku_id}` 和 `order:{order_id}`，所以都可以用"剩余库存 + 已卖出 = 初始库存"来检查。naive 超卖时，剩余库存是负数，已卖出的数量大于初始库存。
 - 剩余库存用 `scripts/seed.py` 的 `remaining_stock(skus, strategy)` 读（命令行：`python scripts/seed.py --show-stock --strategy lua`）。它按策略去对应的地方读，调用方不用知道 Redis key 或表名。要在 MQ 排空之后再读，否则会和订单数对不上。

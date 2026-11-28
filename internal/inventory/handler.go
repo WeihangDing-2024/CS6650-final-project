@@ -23,6 +23,8 @@ const (
 	CodeMQUnavailable    = "MQ_UNAVAILABLE"
 	CodeMQTimeout        = "MQ_TIMEOUT"
 	CodeRedisUnavailable = "REDIS_UNAVAILABLE"
+	CodeDBUnavailable    = "DB_UNAVAILABLE"     // db strategies only
+	CodeTooManyConflicts = "TOO_MANY_CONFLICTS" // db-optimistic only
 )
 
 // Service holds everything Inventory depends on. It is created once at
@@ -37,8 +39,11 @@ type Service struct {
 type Config struct {
 	Strategy Strategy
 	// NaiveDelay is a pause between the stock check and the DECR in the naive
-	// strategy, to widen the race window in experiments. Ignored by lua.
+	// strategy, to widen the race window in experiments. Ignored by the others.
 	NaiveDelay time.Duration
+	// DB holds the stock count for the db strategies (required for them,
+	// ignored by lua and naive).
+	DB StockDB
 }
 
 func New(rdb *redis.Client, pub Publisher, cfg Config) *Service {
@@ -81,11 +86,18 @@ func (s *Service) reserve(c *gin.Context) {
 		return
 	}
 
-	// 2. Deduct stock in Redis (reserve.lua, or the naive baseline).
+	// 2. Deduct stock with the configured strategy (reserve.lua by default).
 	res, err := s.reserveStock(ctx, req)
 	if err != nil {
-		platform.Logger(c).Warn("reserve.lua failed", "order_id", req.OrderID, "err", err)
-		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "redis unavailable, retry with the same order_id")
+		platform.Logger(c).Warn("reserve stock failed", "order_id", req.OrderID, "strategy", s.cfg.Strategy, "err", err)
+		switch {
+		case errors.Is(err, ErrTooManyConflicts):
+			fail(c, http.StatusServiceUnavailable, CodeTooManyConflicts, "too many concurrent updates, retry with the same order_id")
+		case errors.Is(err, ErrDBUnavailable):
+			fail(c, http.StatusServiceUnavailable, CodeDBUnavailable, "postgres unavailable, retry with the same order_id")
+		default:
+			fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "redis unavailable, retry with the same order_id")
+		}
 		return
 	}
 
@@ -102,7 +114,7 @@ func (s *Service) reserve(c *gin.Context) {
 	case resultOK, resultAlreadyReserved:
 		// Continue below.
 	default:
-		platform.Logger(c).Error("reserve.lua returned unknown result", "order_id", req.OrderID, "result", res.Result)
+		platform.Logger(c).Error("reserve stock returned unknown result", "order_id", req.OrderID, "result", res.Result)
 		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "unexpected reply from redis")
 		return
 	}
@@ -149,6 +161,9 @@ func (s *Service) rollback(c *gin.Context, req reserveRequest) {
 	log := platform.Logger(c).With("order_id", req.OrderID, "sku_id", req.SKUID)
 	result, err := s.releaseStock(c.Request.Context(), req)
 	switch {
+	case err != nil && result == releaseReleased:
+		// db strategies: the order is released, but Postgres kept the unit.
+		log.Error("rollback incomplete, one unit stays unsold", "err", err)
 	case err != nil:
 		// Stock stays deducted: no oversell, one item left unsold until a retry.
 		log.Error("rollback failed, stock stays deducted", "err", err)

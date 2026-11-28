@@ -10,6 +10,8 @@
 --
 -- KEYS[1] stock:{sku_id}    KEYS[2] buyers:{sku_id}    KEYS[3] order:{order_id}
 -- ARGV[1] sku_id   ARGV[2] user_id
+-- ARGV[3] '1' to give the stock back to stock:{sku_id}; '0' for the db
+--         strategies, whose stock lives in Postgres (the caller restores it there)
 --
 -- Returns:
 --   'RELEASED'      stock given back, status is now 'released'
@@ -21,7 +23,9 @@ if order[1] ~= 'reserved' or order[2] ~= ARGV[1] or order[3] ~= ARGV[2] then
   return 'NOT_RESERVED'
 end
 
-redis.call('INCR', KEYS[1])
+if ARGV[3] == '1' then
+  redis.call('INCR', KEYS[1])
+end
 redis.call('SREM', KEYS[2], ARGV[2])
 -- sku_id, user_id and reserved_at stay, for debugging.
 redis.call('HSET', KEYS[3], 'status', 'released')

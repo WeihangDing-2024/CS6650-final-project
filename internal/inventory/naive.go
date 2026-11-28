@@ -28,18 +28,8 @@ func (s *Service) reserveNaive(ctx context.Context, req reserveRequest, now int6
 	stock, buyers, order := stockKey(req.SKUID), buyersKey(req.SKUID), orderKey(req.OrderID)
 
 	// 1. Already deducted for this order (a retry)? Change nothing.
-	vals, err := s.rdb.HMGet(ctx, order, "status", "reserved_at").Result()
-	if err != nil {
-		return reservation{}, err
-	}
-	status, _ := vals[0].(string) // nil when the key or field is missing
-	if status == "reserved" || status == "confirmed" {
-		at, _ := vals[1].(string)
-		reservedAt, err := parseReservedAt(at)
-		if err != nil {
-			return reservation{}, err
-		}
-		return reservation{Result: resultAlreadyReserved, Status: status, ReservedAt: reservedAt}, nil
+	if res, done, err := s.checkAlreadyReserved(ctx, req.OrderID); err != nil || done {
+		return res, err
 	}
 
 	// 2. One per user per sku.

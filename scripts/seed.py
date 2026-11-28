@@ -39,7 +39,6 @@ TABLES = ["orders", "inventory", "stock_baseline"]
 
 # Inventory strategies (INVENTORY_STRATEGY, design_docs/inventory-api.md) by
 # where they keep the live stock. Names must match inventory.ParseStrategy.
-# db-lock / db-optimistic are planned in #22.
 REDIS_STRATEGIES = ("lua", "naive")                 # Redis stock:{sku_id}
 POSTGRES_STRATEGIES = ("db-lock", "db-optimistic")  # Postgres inventory.stock
 

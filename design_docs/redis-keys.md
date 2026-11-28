@@ -77,6 +77,8 @@ Worker 写 `confirmed` 时只改 `status` 字段：`HSET order:{order_id} status
    - `SREM buyers:{sku_id} user_id`
    - `HSET order:{order_id} status released`（`sku_id`、`user_id`、`reserved_at` 保留不动，方便事后排查）
 
+数据库策略（`db-lock` / `db-optimistic`）下库存在 Postgres：脚本不动 `stock:{sku_id}`（参数里传 `0`），返回 `RELEASED` 之后由 Inventory 把这一件加回 `inventory.stock`。先改状态再加库存，第二次回滚会看到 `NOT_RESERVED`，不会加回两次。
+
 第 1 步的状态检查不能省：如果不检查，Worker 已经把订单写成 `confirmed` 之后，晚到的回滚还会把它改成 `released` 并把库存加回去；或者同一单被回滚两次，库存被加回两次。两种情况最后都会超卖。
 
 回滚本身失败（Redis 连不上）时，库存先多扣着。这样不会超卖，只是少卖一件；调用方用同一个 order_id 重试时会补发 MQ。
