@@ -60,3 +60,4 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
 - `NAIVE_DELAY`（只对 `naive` 有效，默认 `0s`）：在"查库存"和"扣库存"之间停一下，人为加大竞争窗口。不加的话窗口只有两次 Redis 往返（本地不到 1 ms），请求必须几乎同时到达才会超卖；经过 Order API 限流后请求被摊平，就更难复现。实验里如果设了这个值，报告里要写明。
 - 用法：`INVENTORY_STRATEGY=naive NAIVE_DELAY=5ms docker compose up -d inventory`。启动日志里的 `config` 一行会打出当前的策略和 `naive_delay`。
 - 对账：两种策略都写 `buyers:{sku_id}` 和 `order:{order_id}`，所以都可以用"剩余库存 + 已卖出 = 初始库存"来检查。naive 超卖时，剩余库存是负数，已卖出的数量大于初始库存。
+- 剩余库存用 `scripts/seed.py` 的 `remaining_stock(skus, strategy)` 读（命令行：`python scripts/seed.py --show-stock --strategy lua`）。它按策略去对应的地方读，调用方不用知道 Redis key 或表名。要在 MQ 排空之后再读，否则会和订单数对不上。
