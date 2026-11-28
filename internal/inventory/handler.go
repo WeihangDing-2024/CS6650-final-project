@@ -124,9 +124,12 @@ func (s *Service) reserve(c *gin.Context) {
 			fail(c, http.StatusServiceUnavailable, CodeMQTimeout, "no confirm from mq in time, retry with the same order_id")
 			return
 		}
-		// TODO step 5: when res.Result == OK, roll back the deduction here
-		// (conditional, see docs/weihang-notes.md #1). Until then the stock
-		// stays deducted, and a retry with the same order_id re-publishes.
+		// The message definitely did not reach RabbitMQ. Give the stock back,
+		// but only if this call deducted it: on ALREADY_RESERVED an earlier
+		// call did, and its message may be queued.
+		if res.Result == resultOK {
+			s.rollback(c, req)
+		}
 		fail(c, http.StatusServiceUnavailable, CodeMQUnavailable, "mq unavailable, retry with the same order_id")
 		return
 	}
@@ -137,4 +140,23 @@ func (s *Service) reserve(c *gin.Context) {
 		code = http.StatusOK
 	}
 	c.JSON(code, gin.H{"order_id": req.OrderID, "status": res.Status})
+}
+
+// rollback runs release.lua and logs the outcome. The response is 503
+// MQ_UNAVAILABLE whatever happens here; a retry with the same order_id
+// deducts again if the stock was released, or re-publishes if it was not.
+func (s *Service) rollback(c *gin.Context, req reserveRequest) {
+	log := platform.Logger(c).With("order_id", req.OrderID, "sku_id", req.SKUID)
+	result, err := s.releaseStock(c.Request.Context(), req)
+	switch {
+	case err != nil:
+		// Stock stays deducted: no oversell, one item left unsold until a retry.
+		log.Error("rollback failed, stock stays deducted", "err", err)
+	case result == releaseReleased:
+		log.Warn("rolled back after mq failure")
+	default:
+		// Someone changed the order in between (e.g. a concurrent request for
+		// the same order_id). Leave it alone.
+		log.Warn("rollback skipped, order no longer reserved", "result", result)
+	}
 }

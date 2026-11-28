@@ -62,12 +62,23 @@ Worker 写 `confirmed` 时只改 `status` 字段：`HSET order:{order_id} status
 
 第 1 步必须排在第 2 步之前。否则同一单重试时，会被误判成同一个用户又买了一次。
 
-## 回滚（原子执行）
+## 回滚 Lua 脚本（原子执行）
 
-发 MQ **明确失败**时才执行回滚：
+脚本：`internal/inventory/lua/release.lua`。参数：`order_id`、`sku_id`、`user_id`。
 
-- `INCR stock:{sku_id}`
-- `SREM buyers:{sku_id} user_id`
-- `HSET order:{order_id} status released`（`sku_id`、`user_id`、`reserved_at` 保留不动，方便事后排查）
+只有同时满足下面两个条件时才回滚：
+- 扣库存 Lua 返回的是"成功"，也就是库存是**这次调用**扣的。返回"已扣过"时不回滚，因为库存是之前那次调用扣的，那一单的消息可能已经发出去了。
+- 发 MQ **明确失败**（RabbitMQ 连不上，或者返回 nack），消息确定没进队列。
+
+脚本的步骤：
+1. 检查 `order:{order_id}`：`status` 必须还是 `reserved`，并且 `sku_id`、`user_id` 和参数一致。不满足就返回 `NOT_RESERVED`，什么都不改。
+2. 全部通过后，一次性写入三处，返回 `RELEASED`：
+   - `INCR stock:{sku_id}`
+   - `SREM buyers:{sku_id} user_id`
+   - `HSET order:{order_id} status released`（`sku_id`、`user_id`、`reserved_at` 保留不动，方便事后排查）
+
+第 1 步的状态检查不能省：如果不检查，Worker 已经把订单写成 `confirmed` 之后，晚到的回滚还会把它改成 `released` 并把库存加回去；或者同一单被回滚两次，库存被加回两次。两种情况最后都会超卖。
+
+回滚本身失败（Redis 连不上）时，库存先多扣着。这样不会超卖，只是少卖一件；调用方用同一个 order_id 重试时会补发 MQ。
 
 如果是等 MQ 确认超时，**不回滚**。因为消息可能其实已经进了队列，这时候回滚，库存会被多加回来，最后变成超卖。

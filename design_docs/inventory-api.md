@@ -26,7 +26,7 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
 | 404 | sku 不存在 | `{"error_code": "SKU_NOT_FOUND", ...}` |
 | 409 | 售罄 | `{"error_code": "SOLD_OUT", ...}` |
 | 409 | 该用户已买过这个 sku | `{"error_code": "LIMIT_EXCEEDED", ...}` |
-| 503 | 发 MQ 失败，已回滚，可以重试 | `{"error_code": "MQ_UNAVAILABLE", ...}` |
+| 503 | 发 MQ 明确失败。这次新扣的库存已回滚；如果是"已扣过"的单补发失败，不回滚。可以重试 | `{"error_code": "MQ_UNAVAILABLE", ...}` |
 | 503 | 等 MQ 确认超时，**没有回滚**，可以重试 | `{"error_code": "MQ_TIMEOUT", ...}` |
 | 503 | Redis 不可用 | `{"error_code": "REDIS_UNAVAILABLE", ...}` |
 
@@ -39,6 +39,8 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
 
 - **幂等**：同一个 order_id 不管请求几次，库存只扣一次。
 - **已扣过也要补发 MQ**：Lua 返回"已扣过"时，Inventory 分不出上一次的 MQ 到底发出去没有，所以要再发一次。MQ 消息是**至少一次投递**，Worker 必须按 order_id 去重（owner: C）。
+- **回滚**：发 MQ 明确失败、并且库存是这次调用扣的，才回滚（`release.lua`，条件见 [redis-keys.md](redis-keys.md) 的「回滚」一节）。等 MQ 确认超时不回滚。回滚不受调用方超时影响：Order API 已经断开时，回滚照样执行。
+- **已知风险**：同一个 order_id 的两个请求同时到达 Inventory 时，可能一个补发 MQ 成功、另一个发送失败并回滚，结果队列里有消息，库存却被还回去了。Order API 的处理中锁（`inflight:`）能挡住大部分情况；Order API 先超时释放锁的情况见 #19。
 - 有一种情况没人兜底：扣完库存后 Inventory 崩了，Order API 也没有重试。这时 `order:{order_id}` 会一直停在 `reserved`。这种订单留给对账脚本处理（owner: C）。
 
 `error_code` 的取值是全组共用的，需要和 A、C 确认。
