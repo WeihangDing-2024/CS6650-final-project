@@ -13,6 +13,44 @@ make down      # stop, keep data
 make reset     # stop and wipe volumes (re-runs schema + queue definitions)
 ```
 
+## Running an experiment
+
+Every experiment uses the same harness, so variants are measured with the same workload,
+metrics and run protocol. One configuration = one TOML file in `experiments/`.
+
+```bash
+pip install -r scripts/requirements.txt              # once (locust, redis, psycopg)
+make up                                              # stack running and healthy
+make experiment CONFIG=experiments/smoke.toml        # about a minute; checks everything works
+python harness/run_experiment.py experiments/e1-spike.toml --repeats 1   # a quick single run
+```
+
+Buyers arrive on the configured schedule whether or not earlier buyers are done, and
+each retries on its own, so a slow system gets more load, not less. One machine can only
+keep so many requests in flight (`max_in_flight`, about 4,000 connections at most here);
+when the client is the limit, the run log says so and `rate.csv` shows when.
+
+Each run: reset and seed (`scripts/seed.py`), Locust load, wait until the main and retry
+queues are empty, export Prometheus metrics for the run window; repeated `repeats` times
+(default 3). Output goes to `results/<name>/<UTC time>/` (git-ignored):
+
+| File | What |
+|------|------|
+| `summary.csv` | one row per run (buyers by outcome, requests, retries, client p50/p99, new buyers sent per second, requests in flight, late requests, drain time, DLQ, peak queue depth), then median / min / max |
+| `run-<i>/requests.csv` | every HTTP attempt the client made, with the `order_id` it got back |
+| `run-<i>/rate.csv` | per second: buyers planned vs actually sent, retries, requests in flight, client wait |
+| `run-<i>/metrics.csv` | Prometheus series for the run window; queries in `harness/export_metrics.py` |
+| `run-<i>/run.json` | timestamps, fault events, drain time |
+| `config.toml`, `meta.json` | the config as run; git commit, versions, container state |
+
+To write your own configuration, copy `experiments/smoke.toml` (every field is explained
+there). Service settings for one configuration go under `[services]`, e.g.
+`order-api = { RATE_LIMIT_MODE = "off" }`; a mid-run failure goes under `[fault]`.
+Extra PromQL for your experiment goes under `[metrics.extra]`.
+
+Not built yet: reconciliation (it needs a read-stock interface on Inventory).
+Prometheus has no Inventory metrics until Inventory serves `/metrics`.
+
 ## Ports and credentials (local dev only)
 
 | Component | URL / address | Credentials |
@@ -46,6 +84,9 @@ internal/orderapi/        Order API (owner A): create.go (POST /orders), get.go 
                           limiter.go (RATE_LIMIT_MODE local / redis / off); file map in orderapi.go
 internal/worker/          Worker (owner C): message parsing, Postgres + Redis writes, RabbitMQ consumer
 scripts/publish_test.py   pretends to be Inventory: publishes OrderReserved and checks the Worker confirmed it
+harness/                  test harness (owner C): run_experiment.py (run protocol), locustfile.py
+                          (workload), export_metrics.py (Prometheus -> CSV), expconfig.py (config fields)
+experiments/*.toml        one file per experiment configuration; smoke.toml documents every field
 design_docs/              design docs, by owner: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A)
 ```
 

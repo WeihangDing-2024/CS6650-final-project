@@ -1,0 +1,34 @@
+# E4 failure, first local run (report Section 6): stop Postgres for 60 s under load;
+# measure peak queue depth, time to drain, and whether reconciliation still holds.
+# Field reference: experiments/smoke.toml.
+#
+# Starting values, not from the report: a steady 200 buyers per second for 120 s
+# and 20,000 in stock, so orders keep being accepted while Postgres is down
+# (10 s to 70 s) and the queue actually builds up; the stock runs out around 100 s.
+# Note: the Worker retries 12 times, 5 s apart (about 1 minute, design-decisions M3),
+# so with a 60 s stop some messages may reach the DLQ; that is part of what we measure.
+
+[stock]
+skus = 1
+per_sku = 20000
+
+[workload]
+buyers = 0
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 2.0
+
+[shape]
+kind = "soak"
+rps = 200
+duration_s = 120
+
+[fault]
+service = "postgres"
+action = "stop"
+at_s = 10
+duration_s = 60
+
+[drain]
+timeout_s = 600

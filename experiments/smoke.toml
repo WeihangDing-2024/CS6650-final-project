@@ -1,0 +1,74 @@
+# Smoke test: a tiny run that exercises every step of the harness in about a minute.
+#   make experiment CONFIG=experiments/smoke.toml
+#
+# This file also documents every field. Fields left out take the default shown in
+# harness/expconfig.py (DEFAULTS); unknown fields are an error.
+
+name = "smoke"           # results/<name>/...; default: the file name
+repeats = 1              # default 3 (run protocol); --repeats N overrides
+host = "http://localhost:8081"   # Order API
+cooldown_s = 5           # pause between repeats
+
+[stock]
+skus = 1                 # sku-1 .. sku-N; 1 = one hot item, 100 = traffic spread over 100 items
+per_sku = 10             # starting stock of each sku
+
+[workload]
+buyers = 100             # distinct buyers (user_ids); each tries to buy one unit of a random sku.
+                         # 0 = no limit: buyers keep arriving until the shape ends (step / soak)
+retry = "same_key"       # none     = one try, give up on any non-final answer
+                         # same_key = retry with the same Idempotency-Key (idempotency on)
+                         # new_key  = retry with a fresh key each time (idempotency "off" run)
+                         # Retried answers: no answer / timeout, 429, 503, 409 REQUEST_IN_PROGRESS
+max_attempts = 5         # per buyer, first try included
+backoff_s = 0.2          # wait before each retry; 0 = retry at once
+timeout_s = 2.0          # client timeout per request; past it the attempt counts as no answer
+max_in_flight = 1000     # requests one Locust process keeps in flight at most. A buyer due
+                         # when it is full waits in the client (wait_ms in requests.csv);
+                         # if many wait, the run log warns that the client limited the load.
+                         # One machine has a limited number of connections to one host
+                         # (measured on a WSL laptop: 4096), so keep
+                         # processes x max_in_flight below that.
+processes = 1            # Locust processes; raise when one CPU core can't generate the load.
+                         # Each process takes an equal share of the buyers and of the rate.
+
+[shape]
+# When buyers arrive. Each buyer arrives at its own time whether or not earlier
+# buyers are done, and retries on its own, so when the system slows down the
+# load does not drop and retries add to it. The run ends when every buyer is done.
+kind = "spike"           # spike | step | soak
+# spike: all `buyers` arrive spread evenly over duration_s seconds; 0 = all at t = 0.
+duration_s = 0
+# step: buyers per second start at rps_start and grow by rps_step every step_s seconds,
+#       for `steps` steps (finding the breaking point).
+#   rps_start = 100
+#   rps_step = 100
+#   step_s = 60
+#   steps = 5
+# soak: a steady `rps` buyers per second for duration_s (baseline below capacity).
+#   rps = 100
+#   duration_s = 60
+# Check that the load was really applied: rate.csv in each run directory, and
+# new_per_s / step<k>_new_per_s, late_attempts and max_in_flight in summary.csv.
+
+# Environment variables on the services for this configuration (docker compose
+# override; defaults are restored at the end). Example:
+# [services]
+# order-api = { RATE_LIMIT_MODE = "off" }
+
+# Stop ("stop" = docker compose stop) or kill ("kill" = SIGKILL) one compose service
+# at_s seconds into each run, and start it again duration_s later. Example:
+# [fault]
+# service = "postgres"
+# action = "stop"
+# at_s = 10
+# duration_s = 60
+
+[drain]
+timeout_s = 60           # give up waiting for the main + retry queues to empty
+
+[metrics]
+step_s = 5               # resolution of metrics.csv (= Prometheus scrape interval)
+# Extra PromQL, exported next to the defaults in harness/export_metrics.py:
+# [metrics.extra]
+# pg_lock_waits = 'sum(pg_locks_count{datname="orders", mode="exclusivelock"})'

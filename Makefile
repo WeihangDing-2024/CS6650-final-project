@@ -1,8 +1,9 @@
-.PHONY: up down reset ps logs psql redis-cli seed
+.PHONY: up down reset ps logs psql redis-cli seed experiment
 
 PYTHON ?= python3
 SKUS   ?= 1
 STOCK  ?= 1000
+CONFIG ?= experiments/smoke.toml
 
 ## start all infrastructure (detached) and wait for health checks
 up:
@@ -31,3 +32,7 @@ redis-cli:
 ## reset Redis / Postgres / RabbitMQ to a fresh experiment start (make seed SKUS=1 STOCK=1000)
 seed:
 	$(PYTHON) scripts/seed.py --skus $(SKUS) --stock $(STOCK)
+
+## run one experiment configuration end to end (make experiment CONFIG=experiments/e1-spike.toml)
+experiment:
+	$(PYTHON) harness/run_experiment.py $(CONFIG)

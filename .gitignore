@@ -15,6 +15,7 @@ coverage.*
 .idea/
 .vscode/
 *.swp
+__pycache__/
 .DS_Store
 
 # experiment outputs
