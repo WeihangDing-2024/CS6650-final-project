@@ -10,7 +10,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Results returned by reserve.lua.
+// Results of a reservation attempt (returned by reserve.lua, and by naive.go
+// with the same meaning).
 const (
 	resultOK              = "OK"
 	resultAlreadyReserved = "ALREADY_RESERVED"
@@ -31,20 +32,68 @@ var reserveSrc string
 // (EVALSHA); go-redis falls back to EVAL if Redis doesn't have it yet.
 var reserveScript = redis.NewScript(reserveSrc)
 
-// reservation is what reserve.lua answered.
+// reservation is the outcome of reserveStock, whichever strategy ran.
 type reservation struct {
 	Result     string // one of the result* constants
 	Status     string // "reserved"/"confirmed" for OK and ALREADY_RESERVED, else ""
 	ReservedAt int64  // Unix ms the stock was deducted, for OK and ALREADY_RESERVED, else 0
 }
 
-// reserveStock runs reserve.lua for one order.
+// Strategy selects how stock is deducted (env INVENTORY_STRATEGY). Both give
+// the same results; they differ only in whether the steps are atomic.
+type Strategy string
+
+const (
+	// StrategyLua runs reserve.lua: all checks and writes in one atomic script.
+	// Never oversells. The default.
+	StrategyLua Strategy = "lua"
+	// StrategyNaive runs the same steps as separate Redis commands (naive.go).
+	// Oversells under concurrency; it is the baseline of the stock-deduction
+	// experiment, not for real use.
+	StrategyNaive Strategy = "naive"
+	// StrategyDBLock keeps the stock count in Postgres and deducts it under a
+	// row lock (SELECT ... FOR UPDATE). See db.go and postgres.go.
+	StrategyDBLock Strategy = "db-lock"
+	// StrategyDBOptimistic keeps the stock count in Postgres and deducts it with
+	// a version check, retrying on conflict.
+	StrategyDBOptimistic Strategy = "db-optimistic"
+)
+
+// UsesPostgres reports whether the strategy keeps the stock count in Postgres
+// (inventory.stock) instead of Redis (stock:{sku_id}).
+func (s Strategy) UsesPostgres() bool {
+	return s == StrategyDBLock || s == StrategyDBOptimistic
+}
+
+// ParseStrategy turns INVENTORY_STRATEGY into a Strategy. An unknown value is
+// an error, so a typo cannot silently run a different experiment.
+func ParseStrategy(s string) (Strategy, error) {
+	switch st := Strategy(s); st {
+	case StrategyLua, StrategyNaive, StrategyDBLock, StrategyDBOptimistic:
+		return st, nil
+	}
+	return "", fmt.Errorf("unknown INVENTORY_STRATEGY %q, want one of %q, %q, %q, %q",
+		s, StrategyLua, StrategyNaive, StrategyDBLock, StrategyDBOptimistic)
+}
+
+// reserveStock deducts stock for one order with the configured strategy.
 // A non-nil error means Redis could not be reached or answered something
 // unexpected; the caller cannot tell whether stock was deducted.
 func (s *Service) reserveStock(ctx context.Context, req reserveRequest) (reservation, error) {
-	keys := []string{stockKey(req.SKUID), buyersKey(req.SKUID), orderKey(req.OrderID)}
 	now := time.Now().UnixMilli()
+	switch {
+	case s.cfg.Strategy == StrategyNaive:
+		return s.reserveNaive(ctx, req, now)
+	case s.cfg.Strategy.UsesPostgres():
+		return s.reserveDB(ctx, req, now)
+	default:
+		return s.reserveLua(ctx, req, now)
+	}
+}
 
+// reserveLua runs reserve.lua.
+func (s *Service) reserveLua(ctx context.Context, req reserveRequest, now int64) (reservation, error) {
+	keys := []string{stockKey(req.SKUID), buyersKey(req.SKUID), orderKey(req.OrderID)}
 	vals, err := reserveScript.Run(ctx, s.rdb, keys, req.SKUID, req.UserID, now).StringSlice()
 	if err != nil {
 		return reservation{}, err
@@ -52,11 +101,41 @@ func (s *Service) reserveStock(ctx context.Context, req reserveRequest) (reserva
 	if len(vals) != 3 {
 		return reservation{}, fmt.Errorf("reserve.lua: unexpected reply %q", vals)
 	}
-	res := reservation{Result: vals[0], Status: vals[1]}
-	if vals[2] != "" {
-		if res.ReservedAt, err = strconv.ParseInt(vals[2], 10, 64); err != nil {
-			return reservation{}, fmt.Errorf("reserve.lua: bad reserved_at %q", vals[2])
-		}
+	reservedAt, err := parseReservedAt(vals[2])
+	if err != nil {
+		return reservation{}, err
 	}
-	return res, nil
+	return reservation{Result: vals[0], Status: vals[1], ReservedAt: reservedAt}, nil
+}
+
+// checkAlreadyReserved is step 1 of the strategies that do not use reserve.lua:
+// was stock already deducted for this order (a retry)? If so, done is true and
+// res is the ALREADY_RESERVED answer; nothing is changed either way.
+func (s *Service) checkAlreadyReserved(ctx context.Context, orderID string) (res reservation, done bool, err error) {
+	vals, err := s.rdb.HMGet(ctx, orderKey(orderID), "status", "reserved_at").Result()
+	if err != nil {
+		return reservation{}, false, err
+	}
+	status, _ := vals[0].(string) // nil when the key or field is missing
+	if status != "reserved" && status != "confirmed" {
+		return reservation{}, false, nil
+	}
+	at, _ := vals[1].(string)
+	reservedAt, err := parseReservedAt(at)
+	if err != nil {
+		return reservation{}, false, err
+	}
+	return reservation{Result: resultAlreadyReserved, Status: status, ReservedAt: reservedAt}, true, nil
+}
+
+// parseReservedAt parses reserved_at as stored in order:{order_id}; "" is 0.
+func parseReservedAt(v string) (int64, error) {
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("bad reserved_at %q", v)
+	}
+	return n, nil
 }

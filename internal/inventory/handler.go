@@ -4,13 +4,14 @@ package inventory
 
 import (
 	"errors"
-	"log"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
 	"flashsale/internal/messages"
+	"flashsale/internal/platform"
 )
 
 // Error codes shared with the callers (design_docs/inventory-api.md).
@@ -22,6 +23,8 @@ const (
 	CodeMQUnavailable    = "MQ_UNAVAILABLE"
 	CodeMQTimeout        = "MQ_TIMEOUT"
 	CodeRedisUnavailable = "REDIS_UNAVAILABLE"
+	CodeDBUnavailable    = "DB_UNAVAILABLE"     // db strategies only
+	CodeTooManyConflicts = "TOO_MANY_CONFLICTS" // db-optimistic only
 )
 
 // Service holds everything Inventory depends on. It is created once at
@@ -29,10 +32,22 @@ const (
 type Service struct {
 	rdb *redis.Client
 	pub Publisher
+	cfg Config
 }
 
-func New(rdb *redis.Client, pub Publisher) *Service {
-	return &Service{rdb: rdb, pub: pub}
+// Config selects how stock is deducted.
+type Config struct {
+	Strategy Strategy
+	// NaiveDelay is a pause between the stock check and the DECR in the naive
+	// strategy, to widen the race window in experiments. Ignored by the others.
+	NaiveDelay time.Duration
+	// DB holds the stock count for the db strategies (required for them,
+	// ignored by lua and naive).
+	DB StockDB
+}
+
+func New(rdb *redis.Client, pub Publisher, cfg Config) *Service {
+	return &Service{rdb: rdb, pub: pub, cfg: cfg}
 }
 
 // Routes registers Inventory's endpoints on r.
@@ -71,11 +86,18 @@ func (s *Service) reserve(c *gin.Context) {
 		return
 	}
 
-	// 2. Deduct stock in Redis (atomic Lua script).
+	// 2. Deduct stock with the configured strategy (reserve.lua by default).
 	res, err := s.reserveStock(ctx, req)
 	if err != nil {
-		log.Printf("reserve.lua failed: order_id=%s err=%v", req.OrderID, err)
-		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "redis unavailable, retry with the same order_id")
+		platform.Logger(c).Warn("reserve stock failed", "order_id", req.OrderID, "strategy", s.cfg.Strategy, "err", err)
+		switch {
+		case errors.Is(err, ErrTooManyConflicts):
+			fail(c, http.StatusServiceUnavailable, CodeTooManyConflicts, "too many concurrent updates, retry with the same order_id")
+		case errors.Is(err, ErrDBUnavailable):
+			fail(c, http.StatusServiceUnavailable, CodeDBUnavailable, "postgres unavailable, retry with the same order_id")
+		default:
+			fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "redis unavailable, retry with the same order_id")
+		}
 		return
 	}
 
@@ -92,7 +114,7 @@ func (s *Service) reserve(c *gin.Context) {
 	case resultOK, resultAlreadyReserved:
 		// Continue below.
 	default:
-		log.Printf("reserve.lua returned unknown result %q: order_id=%s", res.Result, req.OrderID)
+		platform.Logger(c).Error("reserve stock returned unknown result", "order_id", req.OrderID, "result", res.Result)
 		fail(c, http.StatusServiceUnavailable, CodeRedisUnavailable, "unexpected reply from redis")
 		return
 	}
@@ -108,15 +130,18 @@ func (s *Service) reserve(c *gin.Context) {
 		ReservedAt: res.ReservedAt,
 	}
 	if err := s.pub.PublishOrderReserved(ctx, msg); err != nil {
-		log.Printf("publish OrderReserved failed: order_id=%s result=%s err=%v", req.OrderID, res.Result, err)
+		platform.Logger(c).Warn("publish OrderReserved failed", "order_id", req.OrderID, "result", res.Result, "err", err)
 		if errors.Is(err, ErrMQTimeout) {
 			// The message may be queued: keep the stock deducted.
 			fail(c, http.StatusServiceUnavailable, CodeMQTimeout, "no confirm from mq in time, retry with the same order_id")
 			return
 		}
-		// TODO step 5: when res.Result == OK, roll back the deduction here
-		// (conditional, see docs/weihang-notes.md #1). Until then the stock
-		// stays deducted, and a retry with the same order_id re-publishes.
+		// The message definitely did not reach RabbitMQ. Give the stock back,
+		// but only if this call deducted it: on ALREADY_RESERVED an earlier
+		// call did, and its message may be queued.
+		if res.Result == resultOK {
+			s.rollback(c, req)
+		}
 		fail(c, http.StatusServiceUnavailable, CodeMQUnavailable, "mq unavailable, retry with the same order_id")
 		return
 	}
@@ -127,4 +152,26 @@ func (s *Service) reserve(c *gin.Context) {
 		code = http.StatusOK
 	}
 	c.JSON(code, gin.H{"order_id": req.OrderID, "status": res.Status})
+}
+
+// rollback runs release.lua and logs the outcome. The response is 503
+// MQ_UNAVAILABLE whatever happens here; a retry with the same order_id
+// deducts again if the stock was released, or re-publishes if it was not.
+func (s *Service) rollback(c *gin.Context, req reserveRequest) {
+	log := platform.Logger(c).With("order_id", req.OrderID, "sku_id", req.SKUID)
+	result, err := s.releaseStock(c.Request.Context(), req)
+	switch {
+	case err != nil && result == releaseReleased:
+		// db strategies: the order is released, but Postgres kept the unit.
+		log.Error("rollback incomplete, one unit stays unsold", "err", err)
+	case err != nil:
+		// Stock stays deducted: no oversell, one item left unsold until a retry.
+		log.Error("rollback failed, stock stays deducted", "err", err)
+	case result == releaseReleased:
+		log.Warn("rolled back after mq failure")
+	default:
+		// Someone changed the order in between (e.g. a concurrent request for
+		// the same order_id). Leave it alone.
+		log.Warn("rollback skipped, order no longer reserved", "result", result)
+	}
 }

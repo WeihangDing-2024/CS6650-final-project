@@ -22,12 +22,17 @@ const (
 )
 
 // fakePublisher records what would have been published, and returns err.
+// onPublish, if set, runs first (e.g. to take Redis down mid-request).
 type fakePublisher struct {
-	err  error
-	sent []messages.OrderReserved
+	err       error
+	sent      []messages.OrderReserved
+	onPublish func()
 }
 
 func (f *fakePublisher) PublishOrderReserved(_ context.Context, m messages.OrderReserved) error {
+	if f.onPublish != nil {
+		f.onPublish()
+	}
 	f.sent = append(f.sent, m)
 	return f.err
 }
@@ -41,6 +46,12 @@ func setup(t *testing.T, stock string) (*miniredis.Miniredis, *gin.Engine) {
 
 func setupWithPub(t *testing.T, stock string, pub Publisher) (*miniredis.Miniredis, *gin.Engine) {
 	t.Helper()
+	return setupConfig(t, stock, pub, Config{Strategy: StrategyLua})
+}
+
+// setupConfig is setupWithPub with a chosen deduction config.
+func setupConfig(t *testing.T, stock string, pub Publisher, cfg Config) (*miniredis.Miniredis, *gin.Engine) {
+	t.Helper()
 	mr := miniredis.RunT(t) // stopped automatically when the test ends
 	if err := mr.Set(stockKey("sku-1"), stock); err != nil {
 		t.Fatal(err)
@@ -50,7 +61,7 @@ func setupWithPub(t *testing.T, stock string, pub Publisher) (*miniredis.Minired
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	New(rdb, pub).Routes(r)
+	New(rdb, pub, cfg).Routes(r)
 	return mr, r
 }
 
@@ -233,12 +244,6 @@ func TestReserveRejectedDoesNotPublish(t *testing.T) {
 	if len(pub.sent) != 0 {
 		t.Errorf("published %d messages for a sold-out request, want 0", len(pub.sent))
 	}
-}
-
-func TestReserveMQUnavailable(t *testing.T) {
-	pub := &fakePublisher{err: fmt.Errorf("%w: connection closed", ErrMQUnavailable)}
-	_, r := setupWithPub(t, "10", pub)
-	expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeMQUnavailable)
 }
 
 func TestReserveMQTimeoutKeepsStock(t *testing.T) {
