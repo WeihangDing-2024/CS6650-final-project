@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -10,32 +11,56 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/redis/go-redis/v9"
+
+	"flashsale/internal/messages"
 )
 
-const goodBody = `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"alice","sku_id":"sku-1","reserved_at":1794076312353}`
+const goodBody = `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"alice","sku_id":"sku-1","quantity":1,"reserved_at":1794076312353}`
 
 func TestParseOrderReserved(t *testing.T) {
 	m, err := ParseOrderReserved([]byte(goodBody))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.ReservedAt != 1794076312353 || m.UserID != "alice" || m.SkuID != "sku-1" {
+	if m.ReservedAt != 1794076312353 || m.UserID != "alice" || m.SKUID != "sku-1" || m.Quantity != 1 {
 		t.Fatalf("got %+v", m)
 	}
 
 	bad := map[string]string{
 		"not json":          `{`,
-		"missing order_id":  `{"user_id":"a","sku_id":"s","reserved_at":1}`,
-		"missing reserved":  `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s"}`,
-		"order_id not uuid": `{"order_id":"abc","user_id":"a","sku_id":"s","reserved_at":1}`,
-		"reserved_at float": `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","reserved_at":1.5}`,
-		"reserved_at str":   `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","reserved_at":"1"}`,
-		"empty user":        `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"","sku_id":"s","reserved_at":1}`,
+		"missing order_id":  `{"user_id":"a","sku_id":"s","quantity":1,"reserved_at":1}`,
+		"missing reserved":  `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","quantity":1}`,
+		"order_id not uuid": `{"order_id":"abc","user_id":"a","sku_id":"s","quantity":1,"reserved_at":1}`,
+		"reserved_at float": `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","quantity":1,"reserved_at":1.5}`,
+		"reserved_at str":   `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","quantity":1,"reserved_at":"1"}`,
+		"empty user":        `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"","sku_id":"s","quantity":1,"reserved_at":1}`,
+		"missing sku_id":    `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","quantity":1,"reserved_at":1}`,
+		"missing quantity":  `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","reserved_at":1}`,
+		"quantity 0":        `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","quantity":0,"reserved_at":1}`,
+		"quantity 2":        `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","quantity":2,"reserved_at":1}`,
+		"quantity str":      `{"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12","user_id":"a","sku_id":"s","quantity":"1","reserved_at":1}`,
 	}
 	for name, body := range bad {
 		if _, err := ParseOrderReserved([]byte(body)); !errors.Is(err, ErrMalformed) {
 			t.Errorf("%s: want ErrMalformed, got %v", name, err)
 		}
+	}
+}
+
+// The body Inventory publishes is the JSON encoding of messages.OrderReserved
+// (internal/inventory/publisher.go), so that encoding must parse back unchanged.
+func TestParseAcceptsWhatInventoryPublishes(t *testing.T) {
+	sent := messages.OrderReserved{
+		OrderID: "019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12", SKUID: "sku-1", UserID: "alice",
+		Quantity: 1, ReservedAt: 1794076312353,
+	}
+	body, err := json.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseOrderReserved(body)
+	if err != nil || got != sent {
+		t.Fatalf("got %+v, err %v; want %+v", got, err, sent)
 	}
 }
 
@@ -45,7 +70,7 @@ type fakeOrders struct {
 	calls    int
 }
 
-func (f *fakeOrders) InsertOrder(context.Context, OrderReserved) (bool, error) {
+func (f *fakeOrders) InsertOrder(context.Context, messages.OrderReserved) (bool, error) {
 	f.calls++
 	return f.inserted, f.err
 }

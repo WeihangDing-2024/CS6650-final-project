@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+
+	"flashsale/internal/messages"
 )
 
 // ErrPermanent marks an error that retrying will not fix (e.g. a constraint
@@ -27,8 +29,8 @@ type PostgresOrders struct{ Pool *pgxpool.Pool }
 // InsertOrder returns inserted=false when the order_id is already there
 // (duplicate message). Integrity / bad-data errors are wrapped in ErrPermanent;
 // everything else (connection, timeout) is left as is and treated as transient.
-func (p *PostgresOrders) InsertOrder(ctx context.Context, m OrderReserved) (bool, error) {
-	tag, err := p.Pool.Exec(ctx, insertOrderSQL, m.OrderID, m.UserID, m.SkuID, m.ReservedAt)
+func (p *PostgresOrders) InsertOrder(ctx context.Context, m messages.OrderReserved) (bool, error) {
+	tag, err := p.Pool.Exec(ctx, insertOrderSQL, m.OrderID, m.UserID, m.SKUID, m.ReservedAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		// SQLSTATE class 23 = integrity constraint violation, 22 = data exception.

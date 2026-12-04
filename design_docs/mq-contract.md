@@ -36,12 +36,15 @@ Inventory 扣库存成功后发这条消息，表示"这一单已经扣了库存
 | `order_id` | string（UUID） | 是 | Order API 生成的订单号 |
 | `user_id` | string | 是 | 下单用户 |
 | `sku_id` | string | 是 | 买的 sku |
+| `quantity` | integer | 是 | 买的件数，固定为 1 |
 | `reserved_at` | integer（Unix 毫秒） | 是 | 这一单最近一次变成 `reserved` 的时间，取 `order:{order_id}` 的 `reserved_at` 字段 |
 
-一单数量固定为 1，所以没有 `quantity` 字段。
+字段定义以 `internal/messages` 的 `OrderReserved` 为准，Inventory 和 Worker 用的是同一份。
+
+Worker 一条消息只写一行订单，代表一件库存。所以 `quantity` 不是 1（包括没带这个字段）的消息按坏消息处理，进 DLQ，不会当成一件写进数据库。
 
 ```json
-{"order_id": "019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12", "user_id": "alice", "sku_id": "sku-1", "reserved_at": 1794076312353}
+{"order_id": "019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12", "user_id": "alice", "sku_id": "sku-1", "quantity": 1, "reserved_at": 1794076312353}
 ```
 
 **header**
@@ -66,7 +69,7 @@ Inventory 扣库存成功后发这条消息，表示"这一单已经扣了库存
 |---|---|---|
 | 成功 | 订单写进数据库，`order:{order_id}` 改成 `confirmed` | 两步都成功后 ack |
 | 重复消息 | 数据库里已经有这一单 | 照样执行 `HSET order:{order_id} status confirmed`（上次可能写了数据库、没来得及改状态），然后 ack |
-| 消息坏了 | JSON 解析不了、缺字段、`order_id` 不是 UUID、`reserved_at` 不是整数 | `nack`（`requeue=false`），自动转进 DLQ |
+| 消息坏了 | JSON 解析不了、缺字段、`order_id` 不是 UUID、`reserved_at` 不是整数、`quantity` 不是 1 | `nack`（`requeue=false`），自动转进 DLQ |
 | 确定会失败的错误 | 写数据库时违反约束（NOT NULL、CHECK 等） | 同上，转进 DLQ |
 | 暂时故障，`x-retry-count` < 12 | Postgres 或 Redis 连不上、超时；以及其他没归类的错误 | 走下面的重试流程 |
 | 暂时故障，`x-retry-count` ≥ 12 | 同上，但已经重试满 12 次 | `nack`（`requeue=false`），转进 DLQ |

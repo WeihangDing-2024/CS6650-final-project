@@ -120,7 +120,7 @@ def main():
     for i in range(args.count):
         order_id, user_id = str(uuid.uuid4()), f"test-{run}-{i}"
         reserved_at = reserve(r, order_id, user_id, args.sku)
-        body = json.dumps({"order_id": order_id, "user_id": user_id, "sku_id": args.sku, "reserved_at": reserved_at})
+        body = json.dumps({"order_id": order_id, "user_id": user_id, "sku_id": args.sku, "quantity": 1, "reserved_at": reserved_at})
         for _ in range(2 if args.dup else 1):
             if not publish(body):
                 sys.exit("message was not routed to any queue -- are the queues defined? (make reset; make up)")

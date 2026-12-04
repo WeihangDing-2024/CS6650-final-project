@@ -9,6 +9,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"flashsale/internal/messages"
 )
 
 // MaxRetries: mq-contract.md, x-retry-count >= 12 goes to the DLQ (M3, provisional).
@@ -27,7 +29,7 @@ func (a Action) String() string { return [...]string{"ack", "dlq", "retry"}[a] }
 
 // OrderWriter / StatusWriter are implemented by PostgresOrders / RedisStatus.
 type OrderWriter interface {
-	InsertOrder(ctx context.Context, m OrderReserved) (inserted bool, err error)
+	InsertOrder(ctx context.Context, m messages.OrderReserved) (inserted bool, err error)
 }
 type StatusWriter interface {
 	Confirm(ctx context.Context, orderID string) (existed bool, err error)
@@ -62,7 +64,7 @@ func (h *Handler) Handle(ctx context.Context, body []byte, retryCount int) Actio
 		log.Error("malformed message, to DLQ", "err", err)
 		return DLQ
 	}
-	log = log.With("order_id", m.OrderID, "sku_id", m.SkuID, "user_id", m.UserID)
+	log = log.With("order_id", m.OrderID, "sku_id", m.SKUID, "user_id", m.UserID)
 
 	inserted, err := h.Orders.InsertOrder(ctx, m)
 	if err != nil {

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"flashsale/internal/messages"
 )
 
 // fakeAck records what the consumer did with a delivery.
@@ -41,7 +43,7 @@ func (f *fakeAck) Reject(uint64, bool) error { return nil }
 // handler's deadline and fails with a transient error.
 type hangingOrders struct{}
 
-func (hangingOrders) InsertOrder(ctx context.Context, _ OrderReserved) (bool, error) {
+func (hangingOrders) InsertOrder(ctx context.Context, _ messages.OrderReserved) (bool, error) {
 	<-ctx.Done()
 	return false, ctx.Err()
 }

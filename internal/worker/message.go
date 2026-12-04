@@ -9,44 +9,39 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-)
 
-// OrderReserved is the message body Inventory publishes (mq-contract.md).
-type OrderReserved struct {
-	OrderID    string
-	UserID     string
-	SkuID      string
-	ReservedAt int64 // Unix ms
-}
+	"flashsale/internal/messages"
+)
 
 // ErrMalformed marks a message that can never be processed: it goes to the DLQ.
 var ErrMalformed = errors.New("malformed message")
 
-// ParseOrderReserved decodes and validates a message body. Any problem is
-// wrapped in ErrMalformed.
-func ParseOrderReserved(body []byte) (OrderReserved, error) {
-	var raw struct {
-		OrderID    *string         `json:"order_id"`
-		UserID     *string         `json:"user_id"`
-		SkuID      *string         `json:"sku_id"`
-		ReservedAt json.RawMessage `json:"reserved_at"`
+// ParseOrderReserved decodes a message body into the definition shared with
+// Inventory (internal/messages) and applies the Worker's own checks. Any
+// problem is wrapped in ErrMalformed.
+//
+// A missing field decodes to "" or 0, which the checks below refuse, so missing
+// and empty are treated alike. Decoding into an integer field refuses strings
+// ("1") and fractions (1.5).
+func ParseOrderReserved(body []byte) (messages.OrderReserved, error) {
+	var m messages.OrderReserved
+	if err := json.Unmarshal(body, &m); err != nil {
+		return messages.OrderReserved{}, fmt.Errorf("%w: bad json: %v", ErrMalformed, err)
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return OrderReserved{}, fmt.Errorf("%w: bad json: %v", ErrMalformed, err)
+	if m.UserID == "" || m.SKUID == "" {
+		return messages.OrderReserved{}, fmt.Errorf("%w: missing or empty user_id or sku_id", ErrMalformed)
 	}
-	switch {
-	case raw.OrderID == nil, raw.UserID == nil, raw.SkuID == nil, raw.ReservedAt == nil:
-		return OrderReserved{}, fmt.Errorf("%w: missing field", ErrMalformed)
-	case *raw.UserID == "", *raw.SkuID == "":
-		return OrderReserved{}, fmt.Errorf("%w: empty user_id or sku_id", ErrMalformed)
+	if _, err := uuid.Parse(m.OrderID); err != nil {
+		return messages.OrderReserved{}, fmt.Errorf("%w: order_id is not a UUID", ErrMalformed)
 	}
-	if _, err := uuid.Parse(*raw.OrderID); err != nil {
-		return OrderReserved{}, fmt.Errorf("%w: order_id is not a UUID", ErrMalformed)
+	if m.ReservedAt <= 0 {
+		return messages.OrderReserved{}, fmt.Errorf("%w: reserved_at is not a positive integer", ErrMalformed)
 	}
-	// Unmarshal into int64 rejects strings ("1") and fractions (1.5).
-	var ms int64
-	if err := json.Unmarshal(raw.ReservedAt, &ms); err != nil || ms <= 0 {
-		return OrderReserved{}, fmt.Errorf("%w: reserved_at is not a positive integer", ErrMalformed)
+	// One message becomes one row in orders, which stands for one unit of
+	// stock. Any other quantity would make the database disagree with the
+	// stock count, so it is refused instead of written as one unit.
+	if m.Quantity != 1 {
+		return messages.OrderReserved{}, fmt.Errorf("%w: quantity is %d, want 1", ErrMalformed, m.Quantity)
 	}
-	return OrderReserved{OrderID: *raw.OrderID, UserID: *raw.UserID, SkuID: *raw.SkuID, ReservedAt: ms}, nil
+	return m, nil
 }

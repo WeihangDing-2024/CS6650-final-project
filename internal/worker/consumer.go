@@ -11,10 +11,14 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"flashsale/internal/messages"
 )
 
+// The exchange name comes from internal/messages. The rest is the Worker's own:
+// it consumes by queue name (messages only has the routing key Inventory
+// publishes with) and is the only one that uses the retry queue.
 const (
-	Exchange        = "orders"
 	MainQueue       = "order.reserved"
 	RetryRoutingKey = "order.reserved.retry"
 	RetryHeader     = "x-retry-count"
@@ -137,7 +141,7 @@ func (c *Consumer) publishRetry(ctx context.Context, d amqp.Delivery, next int) 
 	}
 	headers[RetryHeader] = int32(next)
 
-	conf, err := c.publish.PublishWithDeferredConfirmWithContext(ctx, Exchange, RetryRoutingKey, false, false, amqp.Publishing{
+	conf, err := c.publish.PublishWithDeferredConfirmWithContext(ctx, messages.Exchange, RetryRoutingKey, false, false, amqp.Publishing{
 		Headers:         headers,
 		ContentType:     d.ContentType,
 		ContentEncoding: d.ContentEncoding,
