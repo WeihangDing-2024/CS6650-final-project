@@ -11,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"flashsale/internal/messages"
+	"flashsale/internal/rediskeys"
 )
 
 // ErrPermanent marks an error that retrying will not fix (e.g. a constraint
@@ -52,14 +53,12 @@ end
 redis.call('HSET', KEYS[1], 'status', 'confirmed')
 return 1`)
 
-// RedisStatus updates order:{order_id}.
+// RedisStatus updates order:{order_id}, Inventory's order record
+// (design_docs/redis-keys.md).
 type RedisStatus struct{ RDB *redis.Client }
-
-// OrderKey: Inventory's order record (design_docs/redis-keys.md).
-func OrderKey(orderID string) string { return "order:" + orderID }
 
 // Confirm returns existed=false when the key is missing (nothing written).
 func (r *RedisStatus) Confirm(ctx context.Context, orderID string) (bool, error) {
-	n, err := confirmScript.Run(ctx, r.RDB, []string{OrderKey(orderID)}).Int()
+	n, err := confirmScript.Run(ctx, r.RDB, []string{rediskeys.Order(orderID)}).Int()
 	return n == 1, err
 }

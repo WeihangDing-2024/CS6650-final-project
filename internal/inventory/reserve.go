@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"flashsale/internal/rediskeys"
 )
 
 // Results of a reservation attempt (returned by reserve.lua, and by naive.go
@@ -21,9 +23,9 @@ const (
 )
 
 // Key names, see design_docs/redis-keys.md.
-func stockKey(skuID string) string   { return "stock:" + skuID }
-func buyersKey(skuID string) string  { return "buyers:" + skuID }
-func orderKey(orderID string) string { return "order:" + orderID }
+func stockKey(skuID string) string   { return rediskeys.Stock(skuID) }
+func buyersKey(skuID string) string  { return rediskeys.Buyers(skuID) }
+func orderKey(orderID string) string { return rediskeys.Order(orderID) }
 
 //go:embed lua/reserve.lua
 var reserveSrc string
