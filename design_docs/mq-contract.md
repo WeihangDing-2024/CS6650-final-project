@@ -49,7 +49,8 @@ Inventory 扣库存成功后发这条消息，表示"这一单已经扣了库存
 | header | 类型 | 说明 |
 |---|---|---|
 | `x-retry-count` | integer | 已经重试过几次。Inventory 发的时候不写（视为 0），Worker 每次放进重试队列时加 1 |
-| `X-Request-ID` | string | 这一单在 Order API 收到请求时的 request id（Order API → Inventory 的 HTTP header 原样带过来）。Worker 把它写进每条日志，用来串起一单在三个服务里的日志。可以不带：没有时 Worker 照常处理 |
+
+消息里不带 request id：request id 只在单个服务内部有效，跨服务用 `order_id` 追踪（#12）。
 
 ## 发送方约定（Inventory）
 

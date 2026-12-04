@@ -53,8 +53,8 @@ type Handler struct {
 
 // Handle runs the decision table in mq-contract.md and returns what to do with
 // the delivery. retryCount is the x-retry-count header (0 if absent).
-func (h *Handler) Handle(ctx context.Context, body []byte, retryCount int, requestID string) Action {
-	log := h.Log.With("request_id", requestID, "retry_count", retryCount)
+func (h *Handler) Handle(ctx context.Context, body []byte, retryCount int) Action {
+	log := h.Log.With("retry_count", retryCount)
 
 	m, err := ParseOrderReserved(body)
 	if err != nil {

@@ -86,7 +86,7 @@ func TestHandleDecisionTable(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &Handler{Orders: &tc.orders, Status: &tc.status, Log: log}
-			if got := h.Handle(context.Background(), []byte(tc.body), tc.retry, "rid"); got != tc.want {
+			if got := h.Handle(context.Background(), []byte(tc.body), tc.retry); got != tc.want {
 				t.Fatalf("action = %v, want %v", got, tc.want)
 			}
 			if (tc.status.calls > 0) != tc.redisCalled {

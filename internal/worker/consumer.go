@@ -18,7 +18,6 @@ const (
 	MainQueue       = "order.reserved"
 	RetryRoutingKey = "order.reserved.retry"
 	RetryHeader     = "x-retry-count"
-	RequestIDHeader = "X-Request-ID"
 )
 
 // Consumer owns one AMQP connection with two channels: one to consume, one in
@@ -85,10 +84,9 @@ func (c *Consumer) Run() error {
 
 func (c *Consumer) process(d amqp.Delivery) {
 	retryCount := headerInt(d.Headers, RetryHeader)
-	requestID, _ := d.Headers[RequestIDHeader].(string)
 
 	ctx, cancel := context.WithTimeout(context.Background(), c.OpTimeout)
-	action := c.Handler.Handle(ctx, d.Body, retryCount, requestID)
+	action := c.Handler.Handle(ctx, d.Body, retryCount)
 	cancel()
 
 	switch action {
@@ -97,13 +95,13 @@ func (c *Consumer) process(d amqp.Delivery) {
 	case DLQ:
 		c.must(d.Nack(false, false), "nack", d)
 	case Retry:
-		c.retryOrRequeue(d, retryCount, requestID)
+		c.retryOrRequeue(d, retryCount)
 	}
 }
 
 // retryOrRequeue: copy first, ack the original only after RabbitMQ confirms
 // the copy (mq-contract.md, 重试流程).
-func (c *Consumer) retryOrRequeue(d amqp.Delivery, retryCount int, requestID string) {
+func (c *Consumer) retryOrRequeue(d amqp.Delivery, retryCount int) {
 	// The copy gets a deadline of its own. The handler may have used all of
 	// its time (a Postgres that is down makes the insert wait until the
 	// deadline); a copy sent with that context fails at once.
@@ -120,7 +118,7 @@ func (c *Consumer) retryOrRequeue(d amqp.Delivery, retryCount int, requestID str
 	// ones arrive and the Worker stops for good. If the copy did reach the
 	// retry queue after all, the extra message is a duplicate, which the
 	// Worker already handles.
-	c.Log.Error("retry publish failed, original requeued", "err", err, "request_id", requestID)
+	c.Log.Error("retry publish failed, original requeued", "err", err)
 	c.must(d.Nack(false, true), "nack requeue", d)
 
 	// A closed publish channel is never reopened, so every later copy would
