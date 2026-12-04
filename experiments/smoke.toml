@@ -55,6 +55,10 @@ duration_s = 0
 # override; defaults are restored at the end). Example:
 # [services]
 # order-api = { RATE_LIMIT_MODE = "off" }
+# inventory = { INVENTORY_STRATEGY = "db-lock" }
+# The Inventory strategy must be set here and not from the shell: reconciliation
+# reads the remaining stock from the store that strategy uses (default lua), and
+# the experiment stops if the running Inventory uses a different one.
 
 # Stop ("stop" = docker compose stop) or kill ("kill" = SIGKILL) one compose service
 # at_s seconds into each run, and start it again duration_s later. Example:

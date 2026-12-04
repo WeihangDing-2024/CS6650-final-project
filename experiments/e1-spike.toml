@@ -1,6 +1,6 @@
 # E1 correctness, first local run (report Section 6): spike on Redis Lua,
-# stock 1,000, 10,000 buyers, with retries. Reconciliation runs on the output
-# once it exists (it needs Inventory's read-stock interface).
+# stock 1,000, 10,000 buyers, with retries. Reconciliation at the end of each
+# run says whether anything was oversold or lost (columns: README).
 # Field reference: experiments/smoke.toml.
 #
 # All 10,000 buyers arrive at t = 0. Locally the client keeps at most

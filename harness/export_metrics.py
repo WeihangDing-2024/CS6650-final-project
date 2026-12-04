@@ -34,7 +34,7 @@ DEFAULT_QUERIES = {
     "orderapi_p99_s": f"histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{{{_ORDERS}}}[15s])))",
     "orderapi_outcomes_per_s": "sum by (outcome) (rate(orders_total[15s]))",
     "orderapi_in_flight": 'sum(http_requests_in_flight{service="order-api"})',
-    # Inventory (empty until Inventory serves /metrics through internal/platform)
+    # Inventory
     "inventory_req_per_s_by_status": f"sum by (status) (rate(http_requests_total{{{_RESERVE}}}[15s]))",
     "inventory_p99_s": f"histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{{{_RESERVE}}}[15s])))",
     # RabbitMQ: main / retry / DLQ

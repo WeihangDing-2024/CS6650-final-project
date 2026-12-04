@@ -31,16 +31,16 @@ keep so many requests in flight (`max_in_flight`, about 4,000 connections at mos
 when the client is the limit, the run log says so and `rate.csv` shows when.
 
 Each run: reset and seed (`scripts/seed.py`), Locust load, wait until the main and retry
-queues are empty, export Prometheus metrics for the run window; repeated `repeats` times
-(default 3). Output goes to `results/<name>/<UTC time>/` (git-ignored):
+queues are empty, export Prometheus metrics for the run window, reconciliation; repeated
+`repeats` times (default 3). Output goes to `results/<name>/<UTC time>/` (git-ignored):
 
 | File | What |
 |------|------|
-| `summary.csv` | one row per run (buyers by outcome, requests, retries, client p50/p99, new buyers sent per second, requests in flight, late requests, drain time, DLQ, peak queue depth), then median / min / max |
+| `summary.csv` | one row per run (buyers by outcome, requests, retries, client p50/p99, new buyers sent per second, requests in flight, late requests, drain time, DLQ, peak queue depth, reconciliation), then median / min / max |
 | `run-<i>/requests.csv` | every HTTP attempt the client made, with the `order_id` it got back |
 | `run-<i>/rate.csv` | per second: buyers planned vs actually sent, retries, requests in flight, client wait |
 | `run-<i>/metrics.csv` | Prometheus series for the run window; queries in `harness/export_metrics.py` |
-| `run-<i>/run.json` | timestamps, fault events, drain time |
+| `run-<i>/run.json` | timestamps, fault events, drain time, reconciliation with per-sku numbers |
 | `config.toml`, `meta.json` | the config as run; git commit, versions, container state |
 
 To write your own configuration, copy `experiments/smoke.toml` (every field is explained
@@ -48,8 +48,20 @@ there). Service settings for one configuration go under `[services]`, e.g.
 `order-api = { RATE_LIMIT_MODE = "off" }`; a mid-run failure goes under `[fault]`.
 Extra PromQL for your experiment goes under `[metrics.extra]`.
 
-Not built yet: reconciliation (it needs a read-stock interface on Inventory).
-Prometheus has no Inventory metrics until Inventory serves `/metrics`.
+Reconciliation (`harness/reconcile.py`) runs at the end of every run and compares the
+stock sold, the orders in Postgres and the `order_id`s the clients got 202 for:
+
+| Column in `summary.csv` | Meaning (0 = nothing wrong) |
+|------|------|
+| `oversold` | orders beyond a sku's starting stock |
+| `lost_orders` | a client got 202, Postgres has no such order |
+| `sold_without_order` | stock sold minus orders: stock was deducted and no order exists. `MQ_TIMEOUT` and messages in the DLQ cause it, so read it next to `dlq_end`. Negative = more orders than stock deducted |
+
+It reads the remaining stock from the store the Inventory strategy uses, so the strategy
+must be in the config: `inventory = { INVENTORY_STRATEGY = "db-lock" }` under `[services]`
+(default `lua`). If the running Inventory uses a different one, the experiment stops
+before the first run. To reconcile again by hand, before the next run resets the state:
+`python harness/reconcile.py results/<name>/<UTC time>/run-1`.
 
 ## Ports and credentials (local dev only)
 
