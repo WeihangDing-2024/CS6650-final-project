@@ -17,11 +17,16 @@ buyers = 10000
 retry = "same_key"
 max_attempts = 5
 backoff_s = 0.2
-timeout_s = 2.0
+timeout_s = 3.0            # longer than INVENTORY_TIMEOUT below, so the client does not give up first
 
 [shape]
 kind = "spike"
 duration_s = 0
+
+[services]
+# How long the Order API waits for Inventory. 2 s is what the team agreed on
+# (#19); the code default is still 1 s. The unit is required.
+order-api = { INVENTORY_TIMEOUT = "2s" }
 
 [drain]
 timeout_s = 300
