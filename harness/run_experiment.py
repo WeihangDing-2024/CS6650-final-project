@@ -17,7 +17,8 @@ configuration; [fault] stops or kills one service in the middle of each run.
 Reconciliation reads the remaining stock from the store the Inventory strategy
 uses. The strategy is the one in the config ([services.inventory]
 INVENTORY_STRATEGY, default lua); if the running Inventory container says
-otherwise, the experiment stops before the first run.
+otherwise (for example a strategy set from the shell), the experiment stops
+before it changes a service setting or starts a run.
 
 Usage (stack running: make up):
   python harness/run_experiment.py experiments/smoke.toml [--repeats 1]
@@ -115,24 +116,25 @@ def running_strategy():
     return reconcile.DEFAULT_STRATEGY  # not set: Inventory uses its default
 
 
-def check_strategy(cfg):
-    """The Inventory strategy of this configuration. Stops if the running
-    Inventory uses another one: reconciliation would read the remaining stock
-    from the wrong store, and config.toml would describe a run that did not
-    happen."""
+def configured_strategy(cfg):
+    """The Inventory strategy of this configuration. Stops on a name Inventory
+    does not know, before a container is started with it."""
     want = reconcile.configured_strategy(cfg)
     if want not in reconcile.STRATEGIES:
         sys.exit(f"[services.inventory] INVENTORY_STRATEGY is {want!r}, want one of {reconcile.STRATEGIES}")
-    have = running_strategy()
-    if have is None:
-        log(f"WARNING: could not read INVENTORY_STRATEGY from the inventory container; "
-            f"reconciliation assumes {want}, as configured")
-    elif have != want:
+    return want
+
+
+def stop_on_other_strategy(want, have):
+    """Stops if the running Inventory uses another strategy than the
+    configuration: reconciliation would read the remaining stock from the wrong
+    store, and config.toml would describe a run that did not happen.
+    have: running_strategy(); None (it could not be read) passes."""
+    if have is not None and have != want:
         sys.exit(f"Inventory is running with INVENTORY_STRATEGY={have}, but this configuration says {want} "
                  f"(the default when [services.inventory] does not set it). Set it in the config:\n"
                  f"  [services]\n  inventory = {{ INVENTORY_STRATEGY = \"{have}\" }}\n"
                  f"or start Inventory again without the variable (`make up`).")
-    return want
 
 
 # ---- reachability ------------------------------------------------------------
@@ -326,8 +328,7 @@ def one_run(cfg, cfg_path, out_dir, i, strategy):
     row["req_per_s"] = round(row["requests"] / row["load_s"], 1) if row["load_s"] else 0
 
     try:
-        recon = reconcile.reconcile(skus, cfg["stock"]["per_sku"], strategy,
-                                    reconcile.accepted_order_ids(requests), reconcile.queue_depths())
+        recon = reconcile.reconcile(skus, cfg["stock"]["per_sku"], strategy, requests, reconcile.queue_depths())
     except Exception as e:  # a store that cannot be read must not lose the rest of the run
         recon = {"status": "failed", "error": f"{type(e).__name__}: {e}"}
     recon["queues_emptied"] = drain_s is not None
@@ -539,6 +540,7 @@ def main():
     cfg = expconfig.load(args.config)
     if args.repeats:
         cfg["repeats"] = args.repeats
+    strategy = configured_strategy(cfg)
     out_dir = ROOT / "results" / cfg["name"] / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir.mkdir(parents=True)
     cfg_path = out_dir / "config.toml"
@@ -548,6 +550,11 @@ def main():
     preflight(cfg)
     override = None
     if cfg["services"]:
+        if "INVENTORY_STRATEGY" not in cfg["services"].get("inventory", {}):
+            # Applying the settings below starts Inventory again with the
+            # compose default, so a strategy set from the shell would be
+            # replaced without a word and the check after it would pass.
+            stop_on_other_strategy(strategy, running_strategy())
         override = out_dir / "compose.override.yml"
         write_override(cfg["services"], override)
         log(f"service settings for this experiment: {cfg['services']}")
@@ -556,7 +563,11 @@ def main():
 
     rows, not_ok = [], []
     try:
-        strategy = check_strategy(cfg)
+        have = running_strategy()
+        if have is None:
+            log(f"WARNING: could not read INVENTORY_STRATEGY from the inventory container; "
+                f"reconciliation assumes {strategy}, as configured")
+        stop_on_other_strategy(strategy, have)
         for i in range(1, cfg["repeats"] + 1):
             r, recon_status = one_run(cfg, cfg_path, out_dir, i, strategy)
             rows.append(r)

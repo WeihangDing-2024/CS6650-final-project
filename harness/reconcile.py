@@ -11,7 +11,10 @@ Compared:
   queues        messages left in the main, retry and dead-letter queues
 
 Reported (0 = nothing wrong):
-  oversold            orders beyond a sku's starting stock, summed over the skus
+  oversold            units sold beyond a sku's starting stock, summed over the
+                      skus: orders beyond it or remaining stock below zero,
+                      whichever is larger (an oversold unit whose message is
+                      in the dead-letter queue has no order)
   lost_orders         order_ids a client got 202 for that are not in Postgres
   sold_without_order  stock_sold - orders_db: stock was deducted and no order
                       exists for it. Two known paths cause it: a reservation
@@ -19,6 +22,9 @@ Reported (0 = nothing wrong):
                       deducted) and a message that ended in the dead-letter
                       queue, so read it next to queues.dlq.
                       Negative = more orders than stock deducted.
+
+Status: ok; mismatch (one of the three is not 0); no_data (the clients sent no
+requests, so nothing was checked: the load did not run).
 
 run_experiment.py calls reconcile() at the end of every run. To run it by hand
 against the current state for a run that already exists (nothing is reset):
@@ -79,13 +85,15 @@ def queue_depths():
     return depths
 
 
-def reconcile(skus, per_sku, strategy, accepted, queues):
+def reconcile(skus, per_sku, strategy, rows, queues):
     """Compare stock, orders and the clients' accepted order_ids.
 
-    skus / per_sku: what the run was seeded with. accepted: accepted_order_ids().
-    queues: queue_depths(). Raises whatever the stores raise when one of them
-    cannot be read; the caller decides what a failed reconciliation means.
+    skus / per_sku: what the run was seeded with. rows: the rows of the run's
+    requests*.csv. queues: queue_depths(). Raises whatever the stores raise
+    when one of them cannot be read; the caller decides what a failed
+    reconciliation means.
     """
+    accepted = accepted_order_ids(rows)
     remaining = seed.remaining_stock(skus, strategy)
     orders = orders_in_postgres()
     orders_per_sku = Counter(orders.values())
@@ -97,7 +105,7 @@ def reconcile(skus, per_sku, strategy, accepted, queues):
         "stock_sold": stock_sold,
         "orders_db": len(orders),
         "accepted_ids": len(accepted),
-        "oversold": sum(max(0, orders_per_sku[s] - per_sku) for s in skus),
+        "oversold": sum(max(0, orders_per_sku[s] - per_sku, -remaining[s]) for s in skus),
         "lost_orders": len(lost),
         "sold_without_order": stock_sold - len(orders),
         "queues": queues,
@@ -105,8 +113,16 @@ def reconcile(skus, per_sku, strategy, accepted, queues):
         "by_sku": {s: {"remaining": remaining[s], "sold": per_sku - remaining[s], "orders": orders_per_sku[s]}
                    for s in skus},
     }
-    wrong = result["oversold"] or result["lost_orders"] or result["sold_without_order"]
-    return {"status": "mismatch" if wrong else "ok", **result}
+    if result["oversold"] or result["lost_orders"] or result["sold_without_order"]:
+        status = "mismatch"
+    elif not rows:
+        status = "no_data"  # all zeros agree with each other and say nothing about the system
+    else:
+        status = "ok"
+    return {"status": status, **result}
+
+
+LABELS = {"ok": "OK", "mismatch": "MISMATCH", "no_data": "NO DATA (the clients sent no requests, nothing was checked)"}
 
 
 def describe(r):
@@ -114,7 +130,7 @@ def describe(r):
     if r["status"] == "failed":
         return f"FAILED, not checked: {r['error']}"
     q = r["queues"]
-    return (f"{r['status'].upper()}: stock sold {r['stock_sold']}, orders in Postgres {r['orders_db']}, "
+    return (f"{LABELS[r['status']]}: stock sold {r['stock_sold']}, orders in Postgres {r['orders_db']}, "
             f"accepted by clients {r['accepted_ids']}; oversold {r['oversold']}, lost {r['lost_orders']}, "
             f"sold without order {r['sold_without_order']}; queues main={q['main']} retry={q['retry']} "
             f"dlq={q['dlq']} (strategy {r['strategy']})")
@@ -133,7 +149,7 @@ def main():
         with open(path, newline="") as f:
             rows.extend(csv.DictReader(f))
     result = reconcile(seed.sku_ids(cfg["stock"]["skus"]), cfg["stock"]["per_sku"],
-                       args.strategy or configured_strategy(cfg), accepted_order_ids(rows), queue_depths())
+                       args.strategy or configured_strategy(cfg), rows, queue_depths())
     print(json.dumps(result, indent=2))
     print(describe(result))
 

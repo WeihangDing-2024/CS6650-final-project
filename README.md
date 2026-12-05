@@ -53,14 +53,17 @@ stock sold, the orders in Postgres and the `order_id`s the clients got 202 for:
 
 | Column in `summary.csv` | Meaning (0 = nothing wrong) |
 |------|------|
-| `oversold` | orders beyond a sku's starting stock |
+| `oversold` | units sold beyond a sku's starting stock: orders beyond it, or remaining stock below zero |
 | `lost_orders` | a client got 202, Postgres has no such order |
 | `sold_without_order` | stock sold minus orders: stock was deducted and no order exists. `MQ_TIMEOUT` and messages in the DLQ cause it, so read it next to `dlq_end`. Negative = more orders than stock deducted |
 
+A run whose clients sent no requests is reported as `no_data`, not as ok.
+
 It reads the remaining stock from the store the Inventory strategy uses, so the strategy
 must be in the config: `inventory = { INVENTORY_STRATEGY = "db-lock" }` under `[services]`
-(default `lua`). If the running Inventory uses a different one, the experiment stops
-before the first run. To reconcile again by hand, before the next run resets the state:
+(default `lua`). If the running Inventory uses a different one, e.g. one set from the
+shell, the experiment stops before it changes a service setting or starts a run.
+To reconcile again by hand, before the next run resets the state:
 `python harness/reconcile.py results/<name>/<UTC time>/run-1`.
 
 ## Ports and credentials (local dev only)
