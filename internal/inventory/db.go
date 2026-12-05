@@ -23,7 +23,15 @@ var (
 type StockDB interface {
 	// Deduct takes one unit of the sku's stock. It returns resultOK,
 	// resultSoldOut or resultSKUNotFound; errors wrap ErrDBUnavailable or
-	// ErrTooManyConflicts, and then nothing was deducted.
+	// ErrTooManyConflicts, and the caller assumes nothing was deducted.
+	//
+	// Canceling ctx stops a wait (for the row lock, a connection, a read) but
+	// not the write itself: once the UPDATE or COMMIT is sent, its reply is
+	// awaited even if the caller has gone. Otherwise a cancel arriving while
+	// Postgres commits would leave the unit taken and reported as not taken,
+	// lost without an order (#26, see writeCtx). Still possible, but only when
+	// Postgres is down or slower than writeTimeout: undersold by one, never
+	// oversold.
 	Deduct(ctx context.Context, skuID string) (string, error)
 	// Restore gives one unit back (compensation and rollback).
 	Restore(ctx context.Context, skuID string) error
@@ -49,6 +57,11 @@ const compensateTimeout = time.Second
 //     found or an error -> SREM the claim from step 2.
 //  4. Redis: HSET order:{id} reserved. On failure -> give the unit back in
 //     Postgres and SREM the claim.
+//
+// All steps use the caller's context, so when the Order API gives up the
+// request ends within milliseconds, as with lua: a retry with the same
+// order_id does not meet this one still running. Only the write inside Deduct
+// is shielded from the cancellation (see StockDB.Deduct).
 func (s *Service) reserveDB(ctx context.Context, req reserveRequest, now int64) (reservation, error) {
 	buyers := buyersKey(req.SKUID)
 

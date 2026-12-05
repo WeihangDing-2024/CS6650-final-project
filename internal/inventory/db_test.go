@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+
+	"flashsale/internal/messages"
 )
 
 // fakeDB is an in-memory StockDB. Deduct is atomic (one mutex), like both real
@@ -20,7 +24,8 @@ type fakeDB struct {
 	stock      map[string]int
 	deductErr  error
 	restoreErr error
-	onDeduct   func() // runs after a successful deduction (e.g. to take Redis down)
+	onDeduct   func()                    // runs after a successful deduction (e.g. to take Redis down)
+	onEnter    func(ctx context.Context) // runs first, with the ctx Deduct was given
 }
 
 func newFakeDB(sku1Stock string) *fakeDB {
@@ -28,7 +33,10 @@ func newFakeDB(sku1Stock string) *fakeDB {
 	return &fakeDB{stock: map[string]int{"sku-1": n}}
 }
 
-func (f *fakeDB) Deduct(_ context.Context, sku string) (string, error) {
+func (f *fakeDB) Deduct(ctx context.Context, sku string) (string, error) {
+	if f.onEnter != nil {
+		f.onEnter(ctx)
+	}
 	f.mu.Lock()
 	if f.deductErr != nil {
 		f.mu.Unlock()
@@ -215,5 +223,53 @@ func TestDBRollbackRestoreFailureStillReturnsMQUnavailable(t *testing.T) {
 	}
 	if got := db.get("sku-1"); got != 9 {
 		t.Errorf("postgres stock = %d, want 9 (restore failed)", got)
+	}
+}
+
+// ctxPublisher behaves like the real publisher on a canceled context: nothing
+// is sent, ErrMQUnavailable.
+type ctxPublisher struct{}
+
+func (ctxPublisher) PublishOrderReserved(ctx context.Context, _ messages.OrderReserved) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %v", ErrMQUnavailable, err)
+	}
+	return nil
+}
+
+// postCancelable sends POST /reservations with a context the test can cancel,
+// as the Order API's disconnect does.
+func postCancelable(t *testing.T, r *gin.Engine, ctx context.Context, b string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/reservations", strings.NewReader(b)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+// The caller gives up while the deduction runs, and the write finishes anyway
+// (PostgresStock does not let the cancel cut it off; postgres_test.go checks
+// that against a real Postgres). The next step, the order HSET, is not sent on
+// the canceled context (go-redis refuses to start a command then, though it
+// never abandons one in flight), so the compensation gives the unit back and
+// removes the claim. Nothing is lost and no order hash is left behind.
+func TestDBCallerCancelGivesUnitBack(t *testing.T) {
+	db := newFakeDB("10")
+	mr, r := setupConfig(t, "10", ctxPublisher{}, Config{Strategy: StrategyDBLock, DB: db})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db.onEnter = func(context.Context) { cancel() }
+
+	w := postCancelable(t, r, ctx, body(order1, "alice", "sku-1"))
+	expectError(t, w, http.StatusServiceUnavailable, CodeRedisUnavailable)
+	if got := db.get("sku-1"); got != 10 {
+		t.Errorf("postgres stock = %d, want 10 (given back, no unit lost)", got)
+	}
+	if mr.Exists(orderKey(order1)) {
+		t.Error("order hash written although the request was canceled")
+	}
+	if ok, _ := mr.IsMember(buyersKey("sku-1"), "alice"); ok {
+		t.Error("alice still in buyers:sku-1")
 	}
 }

@@ -162,3 +162,102 @@ func TestPostgresNotFoundAndRestore(t *testing.T) {
 		})
 	}
 }
+
+// slowWrites makes every write to an it-slow-* row take 300 ms when it commits
+// (a deferred trigger, so it runs during COMMIT for db-lock and during the
+// self-committing UPDATE for db-optimistic). Removed when the test ends.
+func slowWrites(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+	for _, q := range []string{
+		`CREATE OR REPLACE FUNCTION it_slow_write() RETURNS trigger LANGUAGE plpgsql AS
+		   $$ BEGIN PERFORM pg_sleep(0.3); RETURN NULL; END $$`,
+		`DROP TRIGGER IF EXISTS it_slow_write ON inventory`,
+		`CREATE CONSTRAINT TRIGGER it_slow_write AFTER UPDATE ON inventory
+		   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+		   WHEN (NEW.sku_id LIKE 'it-slow-%') EXECUTE FUNCTION it_slow_write()`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		pool.Exec(ctx, `DROP TRIGGER IF EXISTS it_slow_write ON inventory`)
+		pool.Exec(ctx, `DROP FUNCTION IF EXISTS it_slow_write()`)
+	})
+}
+
+// #26 item 1: the caller (the Order API timing out) cancels while the write
+// is running. The write must finish and Deduct must report it.
+//
+// This checks the new behavior, it does not reproduce the old bug: before the
+// fix, pgx's cancel request aborted the slow trigger here, so the write was
+// undone and the error was right. The bug needs the cancel to arrive while
+// Postgres is already writing the commit (which ignores it) or after, a window
+// of milliseconds that a test cannot hit reliably.
+func TestPostgresWriteSurvivesCallerCancel(t *testing.T) {
+	pool := testPool(t)
+	slowWrites(t, pool)
+	for _, strategy := range dbStrategies {
+		t.Run(string(strategy), func(t *testing.T) {
+			db, err := NewPostgresStock(pool, strategy, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sku := testSKU(t, pool, "slow-"+string(strategy), 10)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(100*time.Millisecond, cancel) // mid-write: it takes 300 ms
+
+			res, err := db.Deduct(ctx, sku)
+			// Read only after any write Postgres may still be running has had
+			// time to finish (the trigger holds it for 300 ms): a dropped reply
+			// shows up as a failure from Deduct and the stock still going down.
+			time.Sleep(400 * time.Millisecond)
+			stock, _ := readRow(t, pool, sku)
+			if err != nil || res != resultOK {
+				t.Errorf("Deduct = %q, %v; want %q (the write finished), stock now %d", res, err, resultOK, stock)
+			}
+			if stock != 9 {
+				t.Errorf("stock = %d, want 9", stock)
+			}
+		})
+	}
+}
+
+// The other half: waiting for the row lock must still stop when the caller
+// gives up, so the request does not outlive the Order API's timeout.
+func TestPostgresLockWaitIsCancelable(t *testing.T) {
+	pool := testPool(t)
+	db, err := NewPostgresStock(pool, StrategyDBLock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sku := testSKU(t, pool, "lockwait", 10)
+
+	// Another transaction holds the row lock.
+	holder, err := pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(context.Background(), `SELECT 1 FROM inventory WHERE sku_id = $1 FOR UPDATE`, sku); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res, err := db.Deduct(ctx, sku)
+	waited := time.Since(start)
+	holder.Rollback(context.Background())
+
+	if err == nil {
+		t.Errorf("Deduct = %q, nil; want an error after the caller gave up", res)
+	}
+	if waited > time.Second {
+		t.Errorf("Deduct waited %v after a 100 ms deadline, want it to stop promptly", waited)
+	}
+	if stock, _ := readRow(t, pool, sku); stock != 10 {
+		t.Errorf("stock = %d, want 10 (nothing deducted)", stock)
+	}
+}
