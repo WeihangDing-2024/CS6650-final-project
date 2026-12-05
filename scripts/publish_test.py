@@ -36,14 +36,13 @@ RABBITMQ_USER = os.getenv("RABBITMQ_USER", "guest")
 RABBITMQ_PASSWORD = os.getenv("RABBITMQ_PASSWORD", "guest")
 
 
-def publish(body, request_id):
+def publish(body):
     """Publish one message; returns True if RabbitMQ routed it to a queue."""
     auth = base64.b64encode(f"{RABBITMQ_USER}:{RABBITMQ_PASSWORD}".encode()).decode()
     payload = {
         "properties": {
             "delivery_mode": 2,
             "content_type": "application/json",
-            "headers": {"X-Request-ID": request_id},
         },
         "routing_key": "order.reserved",
         "payload": body,
@@ -107,7 +106,7 @@ def main():
 
     if args.malformed:
         before = queue_depth("order.reserved.dlq")
-        publish('{"order_id": "not-a-uuid"}', "test-malformed")
+        publish('{"order_id": "not-a-uuid"}')
         # the management API refreshes queue stats every ~5 s, so poll
         deadline = time.time() + 15
         while (after := queue_depth("order.reserved.dlq")) == before and time.time() < deadline:
@@ -121,12 +120,12 @@ def main():
     for i in range(args.count):
         order_id, user_id = str(uuid.uuid4()), f"test-{run}-{i}"
         reserved_at = reserve(r, order_id, user_id, args.sku)
-        body = json.dumps({"order_id": order_id, "user_id": user_id, "sku_id": args.sku, "reserved_at": reserved_at})
+        body = json.dumps({"order_id": order_id, "user_id": user_id, "sku_id": args.sku, "quantity": 1, "reserved_at": reserved_at})
         for _ in range(2 if args.dup else 1):
-            if not publish(body, f"test-{run}-{i}"):
+            if not publish(body):
                 sys.exit("message was not routed to any queue -- are the queues defined? (make reset; make up)")
         order_ids.append(order_id)
-    print(f"published {len(order_ids)} orders{' (each twice)' if args.dup else ''}, request ids test-{run}-*")
+    print(f"published {len(order_ids)} orders{' (each twice)' if args.dup else ''}, user ids test-{run}-*")
 
     if args.check and not check(r, order_ids, args.timeout):
         sys.exit(1)

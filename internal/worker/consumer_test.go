@@ -1,15 +1,19 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"flashsale/internal/messages"
 )
 
 // fakeAck records what the consumer did with a delivery.
@@ -41,7 +45,7 @@ func (f *fakeAck) Reject(uint64, bool) error { return nil }
 // handler's deadline and fails with a transient error.
 type hangingOrders struct{}
 
-func (hangingOrders) InsertOrder(ctx context.Context, _ OrderReserved) (bool, error) {
+func (hangingOrders) InsertOrder(ctx context.Context, _ messages.OrderReserved) (bool, error) {
 	<-ctx.Done()
 	return false, ctx.Err()
 }
@@ -98,11 +102,16 @@ func TestRetryPublishFailureRequeuesOriginal(t *testing.T) {
 	c, stopped := newRetryingConsumer(func(context.Context, amqp.Delivery, int) error {
 		return errors.New("confirm timeout")
 	})
+	var logged bytes.Buffer
+	c.Log = slog.New(slog.NewJSONHandler(&logged, nil))
 	ack := &fakeAck{}
 	c.process(delivery(ack))
 
 	if ack.nacks != 1 || !ack.requeue || ack.acks != 0 {
 		t.Fatalf("acks=%d nacks=%d requeue=%v, want one nack with requeue", ack.acks, ack.nacks, ack.requeue)
+	}
+	if !strings.Contains(logged.String(), `"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12"`) {
+		t.Fatalf("the log line does not name the order: %s", logged.String())
 	}
 	if *stopped {
 		t.Fatal("one failed publish must not stop the consumer")

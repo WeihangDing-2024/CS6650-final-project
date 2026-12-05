@@ -12,34 +12,36 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"flashsale/internal/rediskeys"
 )
 
 // ---- keys ------------------------------------------------------------------
 
 // IdemKey: what one Idempotency-Key is bound to (HASH, expires). Scoped by
 // user so two users' clients can't collide on the same key.
-func IdemKey(userID, idemKey string) string { return "idem:" + userID + ":" + idemKey }
+func IdemKey(userID, idemKey string) string { return rediskeys.Idem(userID, idemKey) }
 
 // InflightKey: the in-flight lock for one Idempotency-Key (STRING, expires in
 // seconds). Held while a request with that key is calling Inventory.
-func InflightKey(userID, idemKey string) string { return "inflight:" + userID + ":" + idemKey }
+func InflightKey(userID, idemKey string) string { return rediskeys.Inflight(userID, idemKey) }
 
 // RateKey: one window of the global (RATE_LIMIT_MODE=redis) rate limiter.
-func RateKey(window string) string { return "ratelimit:" + window }
+func RateKey(window string) string { return rediskeys.Rate(window) }
 
 // OrderKey: Inventory's order record (HASH, owner B). The Order API only
 // reads its "status" field.
-func OrderKey(orderID string) string { return "order:" + orderID }
+func OrderKey(orderID string) string { return rediskeys.Order(orderID) }
 
 // ---- order status (field "status" of order:<order_id>, owner B) -------------
 
 type Status string
 
 const (
-	StatusNone      Status = ""          // key missing: Inventory never reserved it
-	StatusReserved  Status = "reserved"  // stock taken; MQ published or being published
-	StatusReleased  Status = "released"  // MQ publish failed, stock given back
-	StatusConfirmed Status = "confirmed" // Worker wrote the row to Postgres
+	StatusNone      Status = ""                        // key missing: Inventory never reserved it
+	StatusReserved  Status = rediskeys.StatusReserved  // stock taken; MQ published or being published
+	StatusReleased  Status = rediskeys.StatusReleased  // MQ publish failed, stock given back
+	StatusConfirmed Status = rediskeys.StatusConfirmed // Worker wrote the row to Postgres
 )
 
 // ---- scripts ---------------------------------------------------------------
@@ -147,7 +149,7 @@ func (s *Store) RememberResult(ctx context.Context, userID, idemKey, errorCode s
 
 // OrderStatus reads HGET order:<orderID> status. StatusNone if missing.
 func (s *Store) OrderStatus(ctx context.Context, orderID string) (Status, error) {
-	v, err := s.RDB.HGet(ctx, OrderKey(orderID), "status").Result()
+	v, err := s.RDB.HGet(ctx, OrderKey(orderID), rediskeys.FieldStatus).Result()
 	if errors.Is(err, redis.Nil) {
 		return StatusNone, nil
 	}

@@ -6,13 +6,19 @@
      schedule; every answer the client gets, with its order_id, goes to
      requests.csv
   3. wait until the main and retry queues are empty
-  4. reconciliation (not built yet: it reads remaining stock through
-     Inventory, which has no read endpoint so far), then export Prometheus
-     metrics for the run window to CSV
+  4. export Prometheus metrics for the run window to CSV, then reconciliation:
+     stock sold, orders in Postgres and the order_ids the clients got 202 for
+     must agree (harness/reconcile.py)
   5. repeat (default 3 times) and write the median and range
 
 Optional: [services] sets environment variables on the services for this
 configuration; [fault] stops or kills one service in the middle of each run.
+
+Reconciliation reads the remaining stock from the store the Inventory strategy
+uses. The strategy is the one in the config ([services.inventory]
+INVENTORY_STRATEGY, default lua); if the running Inventory container says
+otherwise (for example a strategy set from the shell), the experiment stops
+before it changes a service setting or starts a run.
 
 Usage (stack running: make up):
   python harness/run_experiment.py experiments/smoke.toml [--repeats 1]
@@ -27,7 +33,8 @@ Output, under results/<name>/<UTC start time>/:
   run-<i>/load-<pid>.json  exact counts from each Locust process
   run-<i>/locust_*.csv   Locust's own stats;  run-<i>/locust.log
   run-<i>/metrics.csv    Prometheus, run window (columns: harness/export_metrics.py)
-  run-<i>/run.json       timestamps, fault events, drain time, per-run numbers
+  run-<i>/run.json       timestamps, fault events, drain time, reconciliation
+                         (with per-sku numbers), per-run numbers
   summary.csv            one row per run, then median / min / max
 """
 
@@ -59,12 +66,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import expconfig  # noqa: E402
 import export_metrics  # noqa: E402
+import reconcile  # noqa: E402
 import seed  # noqa: E402  (scripts/seed.py)
 
 MAIN_QUEUE, RETRY_QUEUE, DLQ = seed.QUEUES  # order.reserved, .retry, .dlq
 WORKER_URL = os.getenv("WORKER_URL", "http://localhost:8083")
 INVENTORY_ADDR = os.getenv("INVENTORY_ADDR", "localhost:8082")
-RECONCILIATION = "not run: waiting for Inventory's read-stock interface"
 # An attempt sent more than LATE_MS after it was due counts as late; when more
 # than LATE_SHARE of the attempts are late, the client, not the system, limited
 # the load and the run says so.
@@ -91,6 +98,43 @@ def write_override(services, path):
     doc = {"services": {svc: {"environment": {k: str(v) for k, v in env.items()}}
                         for svc, env in services.items()}}
     path.write_text(json.dumps(doc, indent=2) + "\n")
+
+
+def running_strategy():
+    """INVENTORY_STRATEGY of the running inventory container; None when it
+    cannot be read (e.g. Inventory does not run under this docker compose)."""
+    def out(cmd):
+        return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30, check=True).stdout
+    try:
+        container = out(["docker", "compose", "ps", "-q", "inventory"]).split()[0]
+        env = out(["docker", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container])
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+    for line in env.splitlines():
+        if line.startswith("INVENTORY_STRATEGY="):
+            return line.split("=", 1)[1]
+    return reconcile.DEFAULT_STRATEGY  # not set: Inventory uses its default
+
+
+def configured_strategy(cfg):
+    """The Inventory strategy of this configuration. Stops on a name Inventory
+    does not know, before a container is started with it."""
+    want = reconcile.configured_strategy(cfg)
+    if want not in reconcile.STRATEGIES:
+        sys.exit(f"[services.inventory] INVENTORY_STRATEGY is {want!r}, want one of {reconcile.STRATEGIES}")
+    return want
+
+
+def stop_on_other_strategy(want, have):
+    """Stops if the running Inventory uses another strategy than the
+    configuration: reconciliation would read the remaining stock from the wrong
+    store, and config.toml would describe a run that did not happen.
+    have: running_strategy(); None (it could not be read) passes."""
+    if have is not None and have != want:
+        sys.exit(f"Inventory is running with INVENTORY_STRATEGY={have}, but this configuration says {want} "
+                 f"(the default when [services.inventory] does not set it). Set it in the config:\n"
+                 f"  [services]\n  inventory = {{ INVENTORY_STRATEGY = \"{have}\" }}\n"
+                 f"or start Inventory again without the variable (`make up`).")
 
 
 # ---- reachability ------------------------------------------------------------
@@ -228,7 +272,7 @@ def wait_for_drain(timeout_s):
     return None
 
 
-def one_run(cfg, cfg_path, out_dir, i):
+def one_run(cfg, cfg_path, out_dir, i, strategy):
     run_dir = out_dir / f"run-{i}"
     run_dir.mkdir(parents=True)
     tag = f"r{i}-{uuid.uuid4().hex[:6]}"
@@ -282,13 +326,23 @@ def one_run(cfg, cfg_path, out_dir, i):
            "drain_s": None if drain_s is None else round(drain_s, 1), "dlq_end": dlq_end,
            **queue_peaks(run_dir / "metrics.csv")}
     row["req_per_s"] = round(row["requests"] / row["load_s"], 1) if row["load_s"] else 0
+
+    try:
+        recon = reconcile.reconcile(skus, cfg["stock"]["per_sku"], strategy, requests, reconcile.queue_depths())
+    except Exception as e:  # a store that cannot be read must not lose the rest of the run
+        recon = {"status": "failed", "error": f"{type(e).__name__}: {e}"}
+    recon["queues_emptied"] = drain_s is not None
+    log(f"run {i}: reconciliation {reconcile.describe(recon)}"
+        + ("" if drain_s is not None else " (the queues had not emptied: these numbers can still change)"))
+    row.update({k: recon.get(k) for k in reconcile.NUMBERS})
+
     (run_dir / "run.json").write_text(json.dumps({
         "tag": tag, "t_start": t0, "t_load_end": t_load_end, "t_drained": t_drained, "t_export_end": t_end,
         "fault_events": [{"what": w, "t": t, "t_rel_s": round(t - t0, 1)} for w, t in (fault.events if fault else [])],
-        "drain_timed_out": drain_s is None, "reconciliation": RECONCILIATION, "warnings": warnings,
+        "drain_timed_out": drain_s is None, "reconciliation": recon, "warnings": warnings,
         "numbers": row,
     }, indent=2) + "\n")
-    return row
+    return row, recon["status"]
 
 
 # ---- numbers -----------------------------------------------------------------
@@ -431,6 +485,11 @@ def queue_peaks(metrics_csv):
     return peaks
 
 
+# None in these columns means "not known" (the queues never emptied, the
+# reconciliation could not run): left out of median / min / max, not counted as 0.
+NOT_KNOWN = {"drain_s", *reconcile.NUMBERS}
+
+
 def write_summary(rows, path):
     cols = list(dict.fromkeys(k for r in rows for k in r))
     with open(path, "w", newline="") as f:
@@ -441,7 +500,7 @@ def write_summary(rows, path):
         for label, fn in (("median", statistics.median), ("min", min), ("max", max)):
             agg = {"run": label}
             for c in cols[1:]:
-                vals = [r.get(c) or 0 for r in rows if not (c == "drain_s" and r.get(c) is None)]
+                vals = [r.get(c) or 0 for r in rows if not (c in NOT_KNOWN and r.get(c) is None)]
                 agg[c] = _tidy(fn(vals)) if vals else None
             w.writerow(agg)
 
@@ -481,6 +540,7 @@ def main():
     cfg = expconfig.load(args.config)
     if args.repeats:
         cfg["repeats"] = args.repeats
+    strategy = configured_strategy(cfg)
     out_dir = ROOT / "results" / cfg["name"] / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir.mkdir(parents=True)
     cfg_path = out_dir / "config.toml"
@@ -490,17 +550,29 @@ def main():
     preflight(cfg)
     override = None
     if cfg["services"]:
+        if "INVENTORY_STRATEGY" not in cfg["services"].get("inventory", {}):
+            # Applying the settings below starts Inventory again with the
+            # compose default, so a strategy set from the shell would be
+            # replaced without a word and the check after it would pass.
+            stop_on_other_strategy(strategy, running_strategy())
         override = out_dir / "compose.override.yml"
         write_override(cfg["services"], override)
         log(f"service settings for this experiment: {cfg['services']}")
         compose(["up", "-d", "--wait"], override)
     (out_dir / "meta.json").write_text(json.dumps(meta(cfg), indent=2) + "\n")
 
-    rows = []
+    rows, not_ok = [], []
     try:
+        have = running_strategy()
+        if have is None:
+            log(f"WARNING: could not read INVENTORY_STRATEGY from the inventory container; "
+                f"reconciliation assumes {strategy}, as configured")
+        stop_on_other_strategy(strategy, have)
         for i in range(1, cfg["repeats"] + 1):
-            rows.append(one_run(cfg, cfg_path, out_dir, i))
-            r = rows[-1]
+            r, recon_status = one_run(cfg, cfg_path, out_dir, i, strategy)
+            rows.append(r)
+            if recon_status != "ok":
+                not_ok.append(f"run {i} {recon_status}")
             log(f"run {i}: buyers={r['buyers']} accepted={r['accepted']} sold_out={r['sold_out']} "
                 f"gave_up={r['gave_up']} error={r['error']} requests={r['requests']} ({r['req_per_s']}/s) "
                 f"p99={r['client_p99_ms']} ms max_in_flight={r['max_in_flight']} late={r['late_attempts']} "
@@ -513,7 +585,8 @@ def main():
         if override:
             log("restoring the default service settings")
             compose(["up", "-d", "--wait"])
-    log(f"done: {out_dir.relative_to(ROOT)}/summary.csv  (reconciliation {RECONCILIATION})")
+    log(f"done: {out_dir.relative_to(ROOT)}/summary.csv  (reconciliation: "
+        + ("ok in every run" if not not_ok else "NOT ok: " + ", ".join(not_ok) + "; see run-<i>/run.json") + ")")
 
 
 if __name__ == "__main__":
