@@ -10,7 +10,7 @@ Every Go service (`order-api`, `inventory`, `worker`) starts from
 | Request ID | Reads `X-Request-ID` or creates a UUID, echoes it back. Get it with `platform.RequestID(c)`. It is valid **inside one service only** (its logs and its response); it is not forwarded to other services or MQ messages. Across services, trace an order by `order_id` |
 | JSON logs | `slog` JSON to stdout, one `"msg":"request"` line per request with `request_id`, `endpoint`, `status`, `latency_ms` |
 | Graceful shutdown | SIGTERM (ECS scale-in) stops accepting, waits up to 10 s for in-flight requests |
-| Config helpers | `platform.Env`, `EnvInt`, `EnvDuration` with defaults |
+| Config helpers | `platform.Env`, `EnvInt`, `EnvDuration` with defaults. Unset or empty gives the default; a value that does not parse (`INVENTORY_TIMEOUT=2`, no unit) logs `bad config` and exits, so a typo never runs an experiment with the default instead |
 
 ## New service in 4 steps
 
