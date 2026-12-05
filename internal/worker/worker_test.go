@@ -1,11 +1,13 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -118,6 +120,26 @@ func TestHandleDecisionTable(t *testing.T) {
 				t.Fatalf("redis called = %v, want %v", tc.status.calls > 0, tc.redisCalled)
 			}
 		})
+	}
+}
+
+// A refused message still names its order in the log when the body has an
+// order_id: tracing is by order_id, and a DLQ entry has to be found again.
+func TestMalformedLogNamesTheOrder(t *testing.T) {
+	var buf bytes.Buffer
+	h := &Handler{Orders: &fakeOrders{}, Status: &fakeStatus{}, Log: slog.New(slog.NewJSONHandler(&buf, nil))}
+	body := strings.Replace(goodBody, `"quantity":1`, `"quantity":2`, 1)
+	if got := h.Handle(context.Background(), []byte(body), 0); got != DLQ {
+		t.Fatalf("action = %v, want %v", got, DLQ)
+	}
+	var line struct {
+		OrderID string `json:"order_id"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil || line.OrderID != "019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12" {
+		t.Fatalf("log line %q: order_id = %q, err %v", buf.String(), line.OrderID, err)
+	}
+	if got := orderIDOf([]byte(`{`)); got != "" {
+		t.Fatalf("orderIDOf(bad json) = %q, want empty", got)
 	}
 }
 

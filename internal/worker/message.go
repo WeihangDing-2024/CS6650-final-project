@@ -45,3 +45,15 @@ func ParseOrderReserved(body []byte) (messages.OrderReserved, error) {
 	}
 	return m, nil
 }
+
+// orderIDOf reads order_id out of a body for a log line, whether or not the
+// rest of the message is valid: tracing is by order_id, and the lines that
+// report a refused or requeued message have no parsed message to take it from.
+// "" when the body is not JSON or has no order_id.
+func orderIDOf(body []byte) string {
+	var m struct {
+		OrderID string `json:"order_id"`
+	}
+	_ = json.Unmarshal(body, &m)
+	return m.OrderID
+}

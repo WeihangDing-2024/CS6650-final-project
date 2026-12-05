@@ -1,10 +1,12 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -100,11 +102,16 @@ func TestRetryPublishFailureRequeuesOriginal(t *testing.T) {
 	c, stopped := newRetryingConsumer(func(context.Context, amqp.Delivery, int) error {
 		return errors.New("confirm timeout")
 	})
+	var logged bytes.Buffer
+	c.Log = slog.New(slog.NewJSONHandler(&logged, nil))
 	ack := &fakeAck{}
 	c.process(delivery(ack))
 
 	if ack.nacks != 1 || !ack.requeue || ack.acks != 0 {
 		t.Fatalf("acks=%d nacks=%d requeue=%v, want one nack with requeue", ack.acks, ack.nacks, ack.requeue)
+	}
+	if !strings.Contains(logged.String(), `"order_id":"019a6f1e-7c2b-7d3e-9a10-2b4c6d8e0f12"`) {
+		t.Fatalf("the log line does not name the order: %s", logged.String())
 	}
 	if *stopped {
 		t.Fatal("one failed publish must not stop the consumer")

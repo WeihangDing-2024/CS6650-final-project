@@ -122,7 +122,7 @@ func (c *Consumer) retryOrRequeue(d amqp.Delivery, retryCount int) {
 	// ones arrive and the Worker stops for good. If the copy did reach the
 	// retry queue after all, the extra message is a duplicate, which the
 	// Worker already handles.
-	c.Log.Error("retry publish failed, original requeued", "err", err)
+	c.Log.Error("retry publish failed, original requeued", "err", err, "order_id", orderIDOf(d.Body))
 	c.must(d.Nack(false, true), "nack requeue", d)
 
 	// A closed publish channel is never reopened, so every later copy would

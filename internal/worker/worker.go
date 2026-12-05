@@ -61,7 +61,7 @@ func (h *Handler) Handle(ctx context.Context, body []byte, retryCount int) Actio
 	m, err := ParseOrderReserved(body)
 	if err != nil {
 		messagesTotal.WithLabelValues("malformed").Inc()
-		log.Error("malformed message, to DLQ", "err", err)
+		log.Error("malformed message, to DLQ", "err", err, "order_id", orderIDOf(body))
 		return DLQ
 	}
 	log = log.With("order_id", m.OrderID, "sku_id", m.SKUID, "user_id", m.UserID)
