@@ -55,7 +55,8 @@ const compensateTimeout = time.Second
 //     pass (the naive strategy's separate check can).
 //  3. Postgres: deduct one unit (row lock or version check). Sold out, sku not
 //     found or an error -> SREM the claim from step 2.
-//  4. Redis: HSET order:{id} reserved. On failure -> give the unit back in
+//  4. Redis: HSET order:{id} reserved. On failure -> look whether it was
+//     written anyway (reply lost); only if it was not, give the unit back in
 //     Postgres and SREM the claim.
 //
 // All steps use the caller's context, so when the Order API gives up the
@@ -103,8 +104,24 @@ func (s *Service) reserveDB(ctx context.Context, req reserveRequest, now int64) 
 		"user_id", req.UserID,
 		"reserved_at", now,
 	).Err(); err != nil {
+		// An error does not prove the HSET did not run: on a read timeout or a
+		// dropped connection Redis may have applied it and only the reply was
+		// lost (#26). Undoing then would oversell: a retry finds the order
+		// reserved, publishes it, and the unit is sold again. So look first.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compensateTimeout)
 		defer cancel()
+		written, cerr := s.orderIs(cctx, req, "reserved")
+		switch {
+		case cerr != nil:
+			// Cannot tell. Keep the unit and the claim: at worst one unit
+			// stays unsold and this user stays blocked; a retry with the same
+			// order_id publishes it if the order was written after all.
+			log.Error("order write failed and could not be checked, keeping the deduction", "err", err, "check_err", cerr)
+			return reservation{}, err
+		case written:
+			log.Warn("order write reported an error but was applied, continuing", "err", err)
+			return reservation{Result: resultOK, Status: "reserved", ReservedAt: now}, nil
+		}
 		if rerr := s.cfg.DB.Restore(cctx, req.SKUID); rerr != nil {
 			log.Error("give stock back to postgres failed, one unit stays unsold", "err", rerr)
 		}

@@ -75,7 +75,14 @@ func (p *PostgresStock) deductLocked(ctx context.Context, skuID string) (string,
 	if err != nil {
 		return "", fmt.Errorf("%w: begin: %v", ErrDBUnavailable, err)
 	}
-	defer tx.Rollback(context.WithoutCancel(ctx)) // no-op after Commit
+	// Ends the transaction on every path but a successful Commit (then it is a
+	// no-op): sold out, sku not found, errors. Bounded, so a stuck connection
+	// cannot hold this request and its pooled connection forever (#26).
+	defer func() {
+		rctx, cancel := writeCtx(ctx)
+		defer cancel()
+		tx.Rollback(rctx)
+	}()
 
 	var stock int
 	err = tx.QueryRow(ctx, `SELECT stock FROM inventory WHERE sku_id = $1 FOR UPDATE`, skuID).Scan(&stock)

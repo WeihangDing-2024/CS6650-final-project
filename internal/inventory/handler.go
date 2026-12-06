@@ -165,8 +165,9 @@ func (s *Service) rollback(c *gin.Context, req reserveRequest) {
 		// db strategies: the order is released, but Postgres kept the unit.
 		log.Error("rollback incomplete, one unit stays unsold", "err", err)
 	case err != nil:
-		// Stock stays deducted: no oversell, one item left unsold until a retry.
-		log.Error("rollback failed, stock stays deducted", "err", err)
+		// Not released, or it could not be checked whether it was. Stock stays
+		// deducted: no oversell, one item left unsold until a retry.
+		log.Error("rollback failed or could not be confirmed, stock stays deducted", "err", err)
 	case result == releaseReleased:
 		log.Warn("rolled back after mq failure")
 	default:

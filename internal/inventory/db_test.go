@@ -2,17 +2,20 @@ package inventory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 
 	"flashsale/internal/messages"
 )
@@ -148,14 +151,17 @@ func TestDBErrorsMapTo503(t *testing.T) {
 	}
 }
 
-// Redis fails after Postgres deducted (step 4): the unit must go back.
-func TestDBGivesStockBackWhenOrderHashFails(t *testing.T) {
+// Redis is gone after Postgres deducted (step 4), so it cannot even be checked
+// whether the order was written. The unit and the claim are kept: giving the
+// unit back could oversell if the order was written; keeping it can only
+// undersell one.
+func TestDBOrderWriteUncheckableKeepsDeduction(t *testing.T) {
 	db := newFakeDB("10")
 	mr, r := setupDB(t, StrategyDBLock, db, &fakePublisher{})
 	db.onDeduct = mr.Close
 	expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeRedisUnavailable)
-	if got := db.get("sku-1"); got != 10 {
-		t.Errorf("postgres stock = %d, want 10 (given back)", got)
+	if got := db.get("sku-1"); got != 9 {
+		t.Errorf("postgres stock = %d, want 9 (kept)", got)
 	}
 }
 
@@ -271,5 +277,142 @@ func TestDBCallerCancelGivesUnitBack(t *testing.T) {
 	}
 	if ok, _ := mr.IsMember(buyersKey("sku-1"), "alice"); ok {
 		t.Error("alice still in buyers:sku-1")
+	}
+}
+
+// lostReply is a go-redis hook that makes the first command matching `match`
+// return an error. With run, the command is sent and executed first and only
+// its reply is replaced (a read timeout after Redis applied it); without, it
+// never reaches Redis.
+type lostReply struct {
+	match func(redis.Cmder) bool
+	run   bool
+	fired atomic.Bool
+}
+
+func (h *lostReply) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *lostReply) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *lostReply) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if !h.match(cmd) || h.fired.Load() {
+			return next(ctx, cmd)
+		}
+		if h.run {
+			// A NOSCRIPT answer to EVALSHA means nothing ran yet; let go-redis
+			// fall back to EVAL and fire on that one.
+			if err := next(ctx, cmd); err != nil && strings.HasPrefix(err.Error(), "NOSCRIPT") {
+				return err
+			}
+		}
+		h.fired.Store(true)
+		err := errors.New("i/o timeout (injected)")
+		cmd.SetErr(err)
+		return err
+	}
+}
+
+func isOrderHSet(cmd redis.Cmder) bool {
+	return cmd.Name() == "hset" && len(cmd.Args()) > 1 && cmd.Args()[1] == orderKey(order1)
+}
+
+// isRelease matches release.lua, run as EVALSHA or, if Redis lacks it, EVAL.
+func isRelease(cmd redis.Cmder) bool {
+	a := cmd.Args()
+	return len(a) > 1 && ((cmd.Name() == "evalsha" && a[1] == releaseScript.Hash()) || (cmd.Name() == "eval" && a[1] == releaseSrc))
+}
+
+// setupHooked is setupConfig with a hook on the Redis client.
+func setupHooked(t *testing.T, cfg Config, pub Publisher, hook redis.Hook) (*miniredis.Miniredis, *gin.Engine) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	mr.Set(stockKey("sku-1"), "10")
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	rdb.AddHook(hook)
+	t.Cleanup(func() { rdb.Close() })
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	New(rdb, pub, cfg).Routes(r)
+	return mr, r
+}
+
+// #26 item 2: the order HSET was applied but its reply was lost. Undoing would
+// oversell, so the request carries on as a success.
+func TestDBOrderWriteReplyLostButApplied(t *testing.T) {
+	db := newFakeDB("10")
+	pub := &fakePublisher{}
+	mr, r := setupHooked(t, Config{Strategy: StrategyDBLock, DB: db}, pub, &lostReply{match: isOrderHSet, run: true})
+	if w := post(t, r, body(order1, "alice", "sku-1")); w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body)
+	}
+	if got := db.get("sku-1"); got != 9 {
+		t.Errorf("postgres stock = %d, want 9 (kept)", got)
+	}
+	if got := mr.HGet(orderKey(order1), "status"); got != "reserved" {
+		t.Errorf("status = %q, want reserved", got)
+	}
+	if ok, _ := mr.IsMember(buyersKey("sku-1"), "alice"); !ok {
+		t.Error("alice removed from buyers, want the claim kept")
+	}
+	if len(pub.sent) != 1 {
+		t.Errorf("published %d messages, want 1", len(pub.sent))
+	}
+}
+
+// The HSET never reached Redis: nothing recorded, so the unit goes back.
+func TestDBOrderWriteNotAppliedIsUndone(t *testing.T) {
+	db := newFakeDB("10")
+	mr, r := setupHooked(t, Config{Strategy: StrategyDBLock, DB: db}, &fakePublisher{}, &lostReply{match: isOrderHSet})
+	expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeRedisUnavailable)
+	if got := db.get("sku-1"); got != 10 {
+		t.Errorf("postgres stock = %d, want 10 (given back)", got)
+	}
+	if mr.Exists(orderKey(order1)) {
+		t.Error("order hash exists, want none")
+	}
+	if ok, _ := mr.IsMember(buyersKey("sku-1"), "alice"); ok {
+		t.Error("alice still in buyers:sku-1")
+	}
+}
+
+// #26 item 4: release.lua ran but its reply was lost. The rollback must still
+// finish: for the db strategies that means giving the unit back to Postgres.
+func TestRollbackReplyLostStillCompletes(t *testing.T) {
+	for _, strategy := range []Strategy{StrategyLua, StrategyDBLock} {
+		t.Run(string(strategy), func(t *testing.T) {
+			cfg := Config{Strategy: strategy}
+			var db *fakeDB
+			if strategy.UsesPostgres() {
+				db = newFakeDB("10")
+				cfg.DB = db
+			}
+			mr, r := setupHooked(t, cfg, &fakePublisher{err: errMQDown}, &lostReply{match: isRelease, run: true})
+			expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeMQUnavailable)
+
+			got, _ := mr.Get(stockKey("sku-1"))
+			if db != nil {
+				got = strconv.Itoa(db.get("sku-1"))
+			}
+			if got != "10" {
+				t.Errorf("stock = %s, want 10 (rolled back)", got)
+			}
+			if st := mr.HGet(orderKey(order1), "status"); st != "released" {
+				t.Errorf("status = %q, want released", st)
+			}
+		})
+	}
+}
+
+// release.lua never ran: the order stays reserved and the stock deducted.
+func TestRollbackNotRunKeepsDeduction(t *testing.T) {
+	db := newFakeDB("10")
+	mr, r := setupHooked(t, Config{Strategy: StrategyDBLock, DB: db}, &fakePublisher{err: errMQDown}, &lostReply{match: isRelease})
+	expectError(t, post(t, r, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeMQUnavailable)
+	if got := db.get("sku-1"); got != 9 {
+		t.Errorf("postgres stock = %d, want 9 (not rolled back)", got)
+	}
+	if st := mr.HGet(orderKey(order1), "status"); st != "reserved" {
+		t.Errorf("status = %q, want reserved", st)
 	}
 }

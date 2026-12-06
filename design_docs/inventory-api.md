@@ -41,7 +41,7 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
 
 - **幂等**：同一个 order_id 不管请求几次，库存只扣一次。
 - **已扣过也要补发 MQ**：Lua 返回"已扣过"时，Inventory 分不出上一次的 MQ 到底发出去没有，所以要再发一次。MQ 消息是**至少一次投递**，Worker 必须按 order_id 去重（owner: C）。
-- **回滚**：发 MQ 明确失败、并且库存是这次调用扣的，才回滚（`release.lua`，条件见 [redis-keys.md](redis-keys.md) 的「回滚」一节）。数据库策略下，`release.lua` 先把订单改成 `released`，再把这一件还给 Postgres。等 MQ 确认超时不回滚。回滚不受调用方超时影响：Order API 已经断开时，回滚照样执行。
+- **回滚**：发 MQ 明确失败、并且库存是这次调用扣的，才回滚（`release.lua`，条件见 [redis-keys.md](redis-keys.md) 的「回滚」一节）。数据库策略下，`release.lua` 先把订单改成 `released`，再把这一件还给 Postgres。`release.lua` 报错时也先读一下订单：如果已经是 `released`，说明脚本其实执行了，只是回复丢了，照常把这一件还给 Postgres（#26 第 4 条）。等 MQ 确认超时不回滚。回滚不受调用方超时影响：Order API 已经断开时，回滚照样执行。
 - **已知风险**：同一个 order_id 的两个请求同时到达 Inventory 时，可能一个补发 MQ 成功、另一个发送失败并回滚，结果队列里有消息，库存却被还回去了。Order API 的处理中锁（`inflight:`）能挡住大部分情况；Order API 先超时释放锁的情况见 #19。
 - 有一种情况没人兜底：扣完库存后 Inventory 崩了，Order API 也没有重试。这时 `order:{order_id}` 会一直停在 `reserved`。这种订单留给对账脚本处理（owner: C）。
 
@@ -63,7 +63,10 @@ Order API 不带 `X-Request-ID`：request id 只在单个服务内部有效，�
   1. Redis：这单已经扣过 → 返回"已扣过"
   2. Redis：`SADD buyers:{sku_id} user_id`，返回 0 说明已经买过 → 超出限购。用 `SADD` 的返回值占位，限购检查本身是原子的
   3. Postgres：扣一件（行锁或乐观锁）。售罄、sku 不存在或出错时，`SREM` 撤回第 2 步的占位
-  4. Redis：写 `order:{order_id}`。失败时把这一件还给 Postgres，并撤回占位
+  4. Redis：写 `order:{order_id}`。报错时先读一下这个订单（#26 第 2 条），因为报错不代表没写进去，可能只是回复丢了：
+     - 已经写进去了：当作成功，继续发 MQ
+     - 确实没写：把这一件还给 Postgres，并撤回占位
+     - 读不了（Redis 还连不上）：库存和占位都保留。万一订单其实写进去了，还回去会导致超卖（重试会补发 MQ）；保留最多少卖一件
   
   扣库存跨了 Redis 和 Postgres 两个地方，所以中途失败要手动撤回前面的步骤。撤回本身失败时只打日志：最坏的结果是一个用户被挡住、或者少卖一件，不会超卖。数据库策略下 Redis 的 `stock:{sku_id}` 不再使用，停在 seed 写入的值。
 - 数据库策略的配置：`POSTGRES_DSN`（和 Worker 同名）、`POSTGRES_MAX_CONNS`（连接池大小，默认 20；行锁下等锁的请求会一直占着连接，所以它也限制了并发数）、`OPTIMISTIC_MAX_RETRIES`（默认 10）。
