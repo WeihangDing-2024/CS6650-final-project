@@ -233,13 +233,21 @@ func TestDBRollbackRestoreFailureStillReturnsMQUnavailable(t *testing.T) {
 }
 
 // ctxPublisher behaves like the real publisher on a canceled context: nothing
-// is sent, ErrMQUnavailable.
-type ctxPublisher struct{}
+// is sent, ErrMQUnavailable. before, if set, runs first (e.g. the caller
+// leaving just before the publish).
+type ctxPublisher struct {
+	before    func()
+	published int
+}
 
-func (ctxPublisher) PublishOrderReserved(ctx context.Context, _ messages.OrderReserved) error {
+func (p *ctxPublisher) PublishOrderReserved(ctx context.Context, _ messages.OrderReserved) error {
+	if p.before != nil {
+		p.before()
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %v", ErrMQUnavailable, err)
 	}
+	p.published++
 	return nil
 }
 
@@ -256,27 +264,64 @@ func postCancelable(t *testing.T, r *gin.Engine, ctx context.Context, b string) 
 
 // The caller gives up while the deduction runs, and the write finishes anyway
 // (PostgresStock does not let the cancel cut it off; postgres_test.go checks
-// that against a real Postgres). The next step, the order HSET, is not sent on
-// the canceled context (go-redis refuses to start a command then, though it
-// never abandons one in flight), so the compensation gives the unit back and
-// removes the claim. Nothing is lost and no order hash is left behind.
-func TestDBCallerCancelGivesUnitBack(t *testing.T) {
+// that against a real Postgres). The order is then finished, not undone: the
+// HSET and the publish do not use the canceled context, so no Restore is
+// needed (under load it would queue for the row lock and often fail, PR #30).
+func TestDBCallerCancelDuringDeductFinishesOrder(t *testing.T) {
 	db := newFakeDB("10")
-	mr, r := setupConfig(t, "10", ctxPublisher{}, Config{Strategy: StrategyDBLock, DB: db})
+	pub := &ctxPublisher{}
+	mr, r := setupConfig(t, "10", pub, Config{Strategy: StrategyDBLock, DB: db})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	db.onEnter = func(context.Context) { cancel() }
 
-	w := postCancelable(t, r, ctx, body(order1, "alice", "sku-1"))
-	expectError(t, w, http.StatusServiceUnavailable, CodeRedisUnavailable)
-	if got := db.get("sku-1"); got != 10 {
-		t.Errorf("postgres stock = %d, want 10 (given back, no unit lost)", got)
+	if w := postCancelable(t, r, ctx, body(order1, "alice", "sku-1")); w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body)
 	}
-	if mr.Exists(orderKey(order1)) {
-		t.Error("order hash written although the request was canceled")
+	expectFinished(t, mr, db, pub)
+}
+
+// The caller leaves after the order is written, just before the publish. With
+// a db strategy the message is still sent; lua keeps the old behavior (the
+// publish fails on the canceled context and release.lua gives the unit back,
+// which is one Redis script and does not fail under load).
+func TestCallerCancelBeforePublish(t *testing.T) {
+	t.Run("db-lock", func(t *testing.T) {
+		db := newFakeDB("10")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		pub := &ctxPublisher{before: cancel}
+		mr, r := setupConfig(t, "10", pub, Config{Strategy: StrategyDBLock, DB: db})
+		if w := postCancelable(t, r, ctx, body(order1, "alice", "sku-1")); w.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body)
+		}
+		expectFinished(t, mr, db, pub)
+	})
+	t.Run("lua", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		pub := &ctxPublisher{before: cancel}
+		mr, r := setupConfig(t, "10", pub, Config{Strategy: StrategyLua})
+		expectError(t, postCancelable(t, r, ctx, body(order1, "alice", "sku-1")), http.StatusServiceUnavailable, CodeMQUnavailable)
+		expectReleased(t, mr, "10")
+	})
+}
+
+// expectFinished checks that alice's order on sku-1 went through on a db
+// strategy: one unit taken in Postgres, order reserved, claim kept, published.
+func expectFinished(t *testing.T, mr *miniredis.Miniredis, db *fakeDB, pub *ctxPublisher) {
+	t.Helper()
+	if got := db.get("sku-1"); got != 9 {
+		t.Errorf("postgres stock = %d, want 9", got)
 	}
-	if ok, _ := mr.IsMember(buyersKey("sku-1"), "alice"); ok {
-		t.Error("alice still in buyers:sku-1")
+	if got := mr.HGet(orderKey(order1), "status"); got != "reserved" {
+		t.Errorf("status = %q, want reserved", got)
+	}
+	if ok, _ := mr.IsMember(buyersKey("sku-1"), "alice"); !ok {
+		t.Error("alice not in buyers:sku-1, want the claim kept")
+	}
+	if pub.published != 1 {
+		t.Errorf("published %d messages, want 1", pub.published)
 	}
 }
 

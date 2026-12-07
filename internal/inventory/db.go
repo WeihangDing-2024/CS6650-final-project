@@ -59,10 +59,15 @@ const compensateTimeout = time.Second
 //     written anyway (reply lost); only if it was not, give the unit back in
 //     Postgres and SREM the claim.
 //
-// All steps use the caller's context, so when the Order API gives up the
-// request ends within milliseconds, as with lua: a retry with the same
-// order_id does not meet this one still running. Only the write inside Deduct
-// is shielded from the cancellation (see StockDB.Deduct).
+// Steps 1-3 use the caller's context up to the write inside Deduct (see
+// StockDB.Deduct), so a request that gave up before taking a unit ends at once.
+// Once a unit is taken, the rest of the request (step 4 here, the publish in
+// the handler) no longer stops when the caller leaves; it finishes the order
+// instead. Stopping would mean giving the unit back with Restore, which needs
+// the same row lock as the requests queued for it: under overload it times out
+// and the unit is lost (measured on PR #30). Finishing costs at most a write
+// timeout and the MQ confirm timeout after the caller left; a retry meanwhile
+// finds the order reserved and re-publishes, which the Worker dedupes.
 func (s *Service) reserveDB(ctx context.Context, req reserveRequest, now int64) (reservation, error) {
 	buyers := buyersKey(req.SKUID)
 
@@ -97,8 +102,11 @@ func (s *Service) reserveDB(ctx context.Context, req reserveRequest, now int64) 
 		return reservation{Result: result}, err
 	}
 
-	// 4.
-	if err := s.rdb.HSet(ctx, orderKey(req.OrderID),
+	// 4. Not canceled with the request (see above): on a canceled context
+	// go-redis would not even send it, and the unit would need giving back.
+	wctx, cancel := writeCtx(ctx)
+	defer cancel()
+	if err := s.rdb.HSet(wctx, orderKey(req.OrderID),
 		"status", "reserved",
 		"sku_id", req.SKUID,
 		"user_id", req.UserID,
