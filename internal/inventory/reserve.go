@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -128,6 +129,23 @@ func (s *Service) checkAlreadyReserved(ctx context.Context, orderID string) (res
 		return reservation{}, false, err
 	}
 	return reservation{Result: resultAlreadyReserved, Status: status, ReservedAt: reservedAt}, true, nil
+}
+
+// orderIs reports whether order:{order_id} has one of the given statuses and
+// belongs to this request's sku and user. Used after a write whose reply was
+// lost (the command may or may not have run) to see what actually happened.
+// Pass every status the order can have reached since the write: while this
+// request waited for the reply, a retry and the Worker may have moved it on
+// (reserved -> confirmed, #31).
+func (s *Service) orderIs(ctx context.Context, req reserveRequest, statuses ...string) (bool, error) {
+	vals, err := s.rdb.HMGet(ctx, orderKey(req.OrderID), "status", "sku_id", "user_id").Result()
+	if err != nil {
+		return false, err
+	}
+	got, _ := vals[0].(string) // nil when the key or field is missing
+	sku, _ := vals[1].(string)
+	user, _ := vals[2].(string)
+	return slices.Contains(statuses, got) && sku == req.SKUID && user == req.UserID, nil
 }
 
 // parseReservedAt parses reserved_at as stored in order:{order_id}; "" is 0.

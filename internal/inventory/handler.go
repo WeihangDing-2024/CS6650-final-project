@@ -3,6 +3,7 @@
 package inventory
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"time"
@@ -129,7 +130,17 @@ func (s *Service) reserve(c *gin.Context) {
 		Quantity:   1,
 		ReservedAt: res.ReservedAt,
 	}
-	if err := s.pub.PublishOrderReserved(ctx, msg); err != nil {
+	pubCtx := ctx
+	if res.Result == resultOK && s.cfg.Strategy.UsesPostgres() {
+		// db strategies: this call took a unit in Postgres, so finish the order
+		// even if the caller has left (bounded by the publisher's confirm
+		// timeout). A failed publish would need the unit given back, which under
+		// load often fails and loses it (see reserveDB). lua and naive keep the
+		// caller's context: their rollback is one Redis script and does not fail
+		// that way.
+		pubCtx = context.WithoutCancel(ctx)
+	}
+	if err := s.pub.PublishOrderReserved(pubCtx, msg); err != nil {
 		platform.Logger(c).Warn("publish OrderReserved failed", "order_id", req.OrderID, "result", res.Result, "err", err)
 		if errors.Is(err, ErrMQTimeout) {
 			// The message may be queued: keep the stock deducted.
@@ -165,8 +176,9 @@ func (s *Service) rollback(c *gin.Context, req reserveRequest) {
 		// db strategies: the order is released, but Postgres kept the unit.
 		log.Error("rollback incomplete, one unit stays unsold", "err", err)
 	case err != nil:
-		// Stock stays deducted: no oversell, one item left unsold until a retry.
-		log.Error("rollback failed, stock stays deducted", "err", err)
+		// Not released, or it could not be checked whether it was. Stock stays
+		// deducted: no oversell, one item left unsold until a retry.
+		log.Error("rollback failed or could not be confirmed, stock stays deducted", "err", err)
 	case result == releaseReleased:
 		log.Warn("rolled back after mq failure")
 	default:

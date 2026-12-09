@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,6 +23,22 @@ var (
 		Help: "db-optimistic requests that gave up after OPTIMISTIC_MAX_RETRIES conflicts (503 TOO_MANY_CONFLICTS).",
 	})
 )
+
+// writeTimeout bounds an UPDATE or COMMIT that the caller can no longer cancel
+// (see writeCtx). Such a write normally takes milliseconds.
+const writeTimeout = time.Second
+
+// writeCtx is the context for a write: not canceled with the request, bounded
+// by writeTimeout. When a command's context is canceled, pgx stops waiting for
+// the reply, closes the connection and sends Postgres a cancel request. That
+// usually aborts the command too, but not once Postgres is committing it (a
+// commit in progress ignores cancel requests) or has finished it: then the unit
+// is gone while Deduct reports a failure (#26). The window is a few
+// milliseconds per write; for a read or a lock wait there is none, since
+// nothing has changed yet.
+func writeCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+}
 
 // PostgresStock deducts stock in the Postgres inventory table
 // (infra/postgres/init.sql, written by scripts/seed.py), either under a row
@@ -58,7 +75,14 @@ func (p *PostgresStock) deductLocked(ctx context.Context, skuID string) (string,
 	if err != nil {
 		return "", fmt.Errorf("%w: begin: %v", ErrDBUnavailable, err)
 	}
-	defer tx.Rollback(context.WithoutCancel(ctx)) // no-op after Commit
+	// Ends the transaction on every path but a successful Commit (then it is a
+	// no-op): sold out, sku not found, errors. Bounded, so a stuck connection
+	// cannot hold this request and its pooled connection forever (#26).
+	defer func() {
+		rctx, cancel := writeCtx(ctx)
+		defer cancel()
+		tx.Rollback(rctx)
+	}()
 
 	var stock int
 	err = tx.QueryRow(ctx, `SELECT stock FROM inventory WHERE sku_id = $1 FOR UPDATE`, skuID).Scan(&stock)
@@ -71,12 +95,17 @@ func (p *PostgresStock) deductLocked(ctx context.Context, skuID string) (string,
 	if stock <= 0 {
 		return resultSoldOut, nil
 	}
-	if _, err := tx.Exec(ctx,
+
+	// From here on the caller cannot cancel: the lock is held, the write is
+	// a few milliseconds, and its outcome must be known.
+	wctx, cancel := writeCtx(ctx)
+	defer cancel()
+	if _, err := tx.Exec(wctx,
 		`UPDATE inventory SET stock = stock - 1, version = version + 1, updated_at = now() WHERE sku_id = $1`,
 		skuID); err != nil {
 		return "", fmt.Errorf("%w: update: %v", ErrDBUnavailable, err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx.Commit(wctx); err != nil {
 		return "", fmt.Errorf("%w: commit: %v", ErrDBUnavailable, err)
 	}
 	return resultOK, nil
@@ -99,10 +128,14 @@ func (p *PostgresStock) deductOptimistic(ctx context.Context, skuID string) (str
 			return resultSoldOut, nil
 		}
 
-		tag, err := p.pool.Exec(ctx,
+		// The UPDATE commits on its own (no transaction), so the caller must
+		// not be able to cut it off; the SELECT above and the next attempt can.
+		wctx, cancel := writeCtx(ctx)
+		tag, err := p.pool.Exec(wctx,
 			`UPDATE inventory SET stock = stock - 1, version = version + 1, updated_at = now()
 			 WHERE sku_id = $1 AND version = $2`,
 			skuID, version)
+		cancel()
 		if err != nil {
 			return "", fmt.Errorf("%w: update: %v", ErrDBUnavailable, err)
 		}

@@ -33,11 +33,17 @@ const releaseTimeout = time.Second
 // has marked the order released, the unit goes back to Postgres. Marking first
 // means a second release finds NOT_RESERVED and cannot give it back twice.
 //
+// If release.lua returns an error, it may still have run (reply lost on a read
+// timeout or a dropped connection), so the order is read again: if this
+// request's order is now released, the script ran and the rollback carries on
+// (#26). Only this request can release its own reservation, so a released
+// order here means this script did it.
+//
 // It returns releaseReleased or releaseNotReserved. An error with
-// releaseNotReserved or "" means nothing was released (Redis unreachable): the
-// stock stays deducted, no oversell, one unit unsold. An error with
-// releaseReleased means the order is released but Postgres did not get the
-// unit back: also one unit unsold.
+// releaseNotReserved or "" means nothing was released, or that could not be
+// checked: the stock stays deducted, no oversell, one unit unsold. An error
+// with releaseReleased means the order is released but Postgres did not get
+// the unit back: also one unit unsold.
 func (s *Service) releaseStock(ctx context.Context, req reserveRequest) (string, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer cancel()
@@ -47,10 +53,21 @@ func (s *Service) releaseStock(ctx context.Context, req reserveRequest) (string,
 	}
 	keys := []string{stockKey(req.SKUID), buyersKey(req.SKUID), orderKey(req.OrderID)}
 	result, err := releaseScript.Run(ctx, s.rdb, keys, req.SKUID, req.UserID, inRedis).Text()
-	if err != nil || result != releaseReleased || inRedis == "1" {
+	if err != nil {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+		ran, cerr := s.orderIs(cctx, req, "released")
+		cancel()
+		if cerr != nil || !ran {
+			return result, err
+		}
+		result, err = releaseReleased, nil // it ran; only the reply was lost
+	}
+	if result != releaseReleased || inRedis == "1" {
 		return result, err
 	}
-	if err := s.cfg.DB.Restore(ctx, req.SKUID); err != nil {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	if err := s.cfg.DB.Restore(rctx, req.SKUID); err != nil {
 		return result, fmt.Errorf("order released, but postgres stock not given back: %w", err)
 	}
 	return result, nil
