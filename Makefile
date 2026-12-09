@@ -1,4 +1,4 @@
-.PHONY: up down reset ps logs psql redis-cli seed experiment
+.PHONY: up down reset ps logs psql redis-cli seed experiment smoke
 
 PYTHON ?= python3
 SKUS   ?= 1
@@ -36,3 +36,7 @@ seed:
 ## run one experiment configuration end to end (make experiment CONFIG=experiments/e1-spike.toml)
 experiment:
 	$(PYTHON) harness/run_experiment.py $(CONFIG)
+
+## one order through the whole path; leaves existing data alone (python scripts/smoke.py --aws for AWS)
+smoke:
+	$(PYTHON) scripts/smoke.py

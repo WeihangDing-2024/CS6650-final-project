@@ -1,0 +1,27 @@
+#!/bin/bash
+# First boot of the data host, run by cloud-init as root after it has written
+# docker-compose.yml, compose.aws.yml and infra/ to /opt/flashsale: install
+# Docker and the compose plugin, start the data services.
+# Log: /var/log/cloud-init-output.log
+set -euxo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+usermod -aG docker ec2-user
+
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-x86_64 \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose
+chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+cd /opt/flashsale
+# Every `docker compose` run in this directory (by hand, over ssh, by the
+# smoke test, by sync.sh) then uses the AWS override too.
+cat > .env <<'EOF'
+COMPOSE_FILE=docker-compose.yml:compose.aws.yml
+REDIS_MAXMEMORY=${redis_maxmemory}
+DATA_SERVICES="${services}"
+EOF
+chown -R ec2-user:ec2-user /opt/flashsale
+
+docker compose up -d --wait ${services}

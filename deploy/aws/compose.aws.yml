@@ -1,0 +1,21 @@
+# Override for the AWS data host (deploy/aws), applied on top of
+# docker-compose.yml through COMPOSE_FILE in /opt/flashsale/.env. Only the
+# storage and monitoring services run there; the Go services run on ECS.
+
+x-restart: &restart
+  # Learner Lab stops the instance when a session ends; this brings the
+  # containers back when it starts again. `docker compose stop` still keeps
+  # a service down, so stopping one in an experiment works as on compose.
+  restart: unless-stopped
+
+services:
+  redis:
+    <<: *restart
+    # Without maxmemory, maxmemory-policy noeviction (redis.conf) never applies.
+    command: ["redis-server", "/etc/redis/redis.conf", "--maxmemory", "${REDIS_MAXMEMORY:-3gb}"]
+  rabbitmq: *restart
+  postgres: *restart
+  prometheus: *restart
+  grafana: *restart
+  redis-exporter: *restart
+  postgres-exporter: *restart

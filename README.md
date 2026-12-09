@@ -13,6 +13,22 @@ make down      # stop, keep data
 make reset     # stop and wipe volumes (re-runs schema + queue definitions)
 ```
 
+## Smoke test
+
+One order through the whole path (Order API → Inventory → RabbitMQ → Worker → Postgres), checked at
+every step. It seeds its own sku and leaves existing data alone, so it can run any time, e.g. right
+after a deploy or before an experiment. Standard-library Python only.
+
+```bash
+python scripts/smoke.py          # local compose (make up first); or: make smoke
+python scripts/smoke.py --aws    # the AWS deployment, see deploy/aws/README.md
+```
+
+## Running on AWS
+
+Order API and Inventory behind ALBs, all three services on ECS Fargate with a replica count each,
+storage on one EC2 host: [deploy/aws/README.md](deploy/aws/README.md).
+
 ## Running an experiment
 
 Every experiment uses the same harness, so variants are measured with the same workload,
@@ -99,6 +115,8 @@ internal/orderapi/        Order API (owner A): create.go (POST /orders), get.go 
                           limiter.go (RATE_LIMIT_MODE local / redis / off); file map in orderapi.go
 internal/worker/          Worker (owner C): message parsing, Postgres + Redis writes, RabbitMQ consumer
 scripts/publish_test.py   pretends to be Inventory: publishes OrderReserved and checks the Worker confirmed it
+scripts/smoke.py          smoke test: one order through the whole path, local or on AWS
+deploy/aws/               Terraform for AWS Learner Lab (ALB, ECS Fargate, data host)
 harness/                  test harness (owner C): run_experiment.py (run protocol), locustfile.py
                           (workload), export_metrics.py (Prometheus -> CSV), expconfig.py (config fields)
 experiments/*.toml        one file per experiment configuration; smoke.toml documents every field

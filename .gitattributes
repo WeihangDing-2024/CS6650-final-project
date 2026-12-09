@@ -1,0 +1,3 @@
+# Run on Linux or in bash: keep LF even when checked out on Windows with core.autocrlf.
+*.sh    text eol=lf
+*.tftpl text eol=lf
