@@ -116,9 +116,13 @@ func (s *Service) reserveDB(ctx context.Context, req reserveRequest, now int64) 
 		// dropped connection Redis may have applied it and only the reply was
 		// lost (#26). Undoing then would oversell: a retry finds the order
 		// reserved, publishes it, and the unit is sold again. So look first.
+		// "confirmed" counts too, as in step 1: while this request waited for
+		// the reply, a retry may have published the order and the Worker
+		// confirmed it (#31). It cannot have been written by anyone else: a
+		// retry that finds no order stops at step 2 on this request's claim.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compensateTimeout)
 		defer cancel()
-		written, cerr := s.orderIs(cctx, req, "reserved")
+		written, cerr := s.orderIs(cctx, req, "reserved", "confirmed")
 		switch {
 		case cerr != nil:
 			// Cannot tell. Keep the unit and the claim: at worst one unit

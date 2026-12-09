@@ -328,11 +328,13 @@ func expectFinished(t *testing.T, mr *miniredis.Miniredis, db *fakeDB, pub *ctxP
 // lostReply is a go-redis hook that makes the first command matching `match`
 // return an error. With run, the command is sent and executed first and only
 // its reply is replaced (a read timeout after Redis applied it); without, it
-// never reaches Redis.
+// never reaches Redis. meanwhile, if set, runs before the error is returned:
+// what other requests do while this one still waits for the reply.
 type lostReply struct {
-	match func(redis.Cmder) bool
-	run   bool
-	fired atomic.Bool
+	match     func(redis.Cmder) bool
+	run       bool
+	meanwhile func()
+	fired     atomic.Bool
 }
 
 func (h *lostReply) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -352,6 +354,9 @@ func (h *lostReply) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			}
 		}
 		h.fired.Store(true)
+		if h.meanwhile != nil {
+			h.meanwhile()
+		}
 		err := errors.New("i/o timeout (injected)")
 		cmd.SetErr(err)
 		return err
@@ -402,6 +407,38 @@ func TestDBOrderWriteReplyLostButApplied(t *testing.T) {
 	}
 	if len(pub.sent) != 1 {
 		t.Errorf("published %d messages, want 1", len(pub.sent))
+	}
+}
+
+// #31: same, but while the first request waits for the lost reply, the Order
+// API gives up and retries with the same order_id; the retry publishes and the
+// Worker confirms the order. The first request then finds "confirmed", not
+// "reserved", and must still treat the order as written: giving the unit back
+// would sell it twice.
+func TestDBOrderWriteReplyLostAndConfirmedMeanwhile(t *testing.T) {
+	db := newFakeDB("10")
+	pub := &fakePublisher{}
+	var r *gin.Engine
+	var mr *miniredis.Miniredis
+	hook := &lostReply{match: isOrderHSet, run: true, meanwhile: func() {
+		if w := post(t, r, body(order1, "alice", "sku-1")); w.Code != http.StatusOK {
+			t.Errorf("retry status = %d, want 200 (ALREADY_RESERVED); body = %s", w.Code, w.Body)
+		}
+		mr.HSet(orderKey(order1), "status", "confirmed") // the Worker
+	}}
+	mr, r = setupHooked(t, Config{Strategy: StrategyDBLock, DB: db}, pub, hook)
+
+	if w := post(t, r, body(order1, "alice", "sku-1")); w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body)
+	}
+	if got := db.get("sku-1"); got != 9 {
+		t.Errorf("postgres stock = %d, want 9 (one order, one unit)", got)
+	}
+	if got := mr.HGet(orderKey(order1), "status"); got != "confirmed" {
+		t.Errorf("status = %q, want confirmed", got)
+	}
+	if ok, _ := mr.IsMember(buyersKey("sku-1"), "alice"); !ok {
+		t.Error("alice removed from buyers, want the claim kept")
 	}
 }
 
