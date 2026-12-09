@@ -103,6 +103,7 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       INVENTORY_URL: http://inventory:8082
+      INVENTORY_TIMEOUT: ${INVENTORY_TIMEOUT:-2s}   # > Inventory MQ_CONFIRM_TIMEOUT (design_docs/order-api.md)
       RATE_LIMIT_MODE: ${RATE_LIMIT_MODE:-local}   # local / redis / off (design_docs/order-api.md)
       RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-1000}
       RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-2000}   # local mode only

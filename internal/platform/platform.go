@@ -28,8 +28,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// RequestIDHeader is propagated across every service hop, so one client's
-// request can be followed through Order API -> Inventory -> Worker logs.
+// RequestIDHeader carries the request id back to the client. It is not
+// forwarded to other services: across services, trace an order by order_id.
 const RequestIDHeader = "X-Request-ID"
 
 const requestIDKey = "request_id"
@@ -165,18 +165,45 @@ func Env(key, def string) string {
 	return def
 }
 
-// EnvInt reads an integer setting with a default.
+// EnvInt reads an integer setting with a default. An unset or empty
+// variable gives def; a value that does not parse stops the service (see
+// badEnv).
 func EnvInt(key string, def int) int {
-	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {
-		return v
+	v := os.Getenv(key)
+	if v == "" {
+		return def
 	}
-	return def
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		badEnv(key, v, err)
+		return def
+	}
+	return n
 }
 
-// EnvDuration reads a duration setting ("300ms", "2s") with a default.
+// EnvDuration reads a duration setting ("300ms", "2s") with a default. An
+// unset or empty variable gives def; a value that does not parse ("2" with no
+// unit) stops the service (see badEnv).
 func EnvDuration(key string, def time.Duration) time.Duration {
-	if v, err := time.ParseDuration(os.Getenv(key)); err == nil {
-		return v
+	v := os.Getenv(key)
+	if v == "" {
+		return def
 	}
-	return def
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		badEnv(key, v, err)
+		return def
+	}
+	return d
 }
+
+// badEnv logs a setting that does not parse and exits. Falling back to the
+// default would start the service normally and run an experiment with a
+// different config than the one written down, which nobody would notice.
+func badEnv(key, value string, err error) {
+	slog.Error("bad config: "+key+" does not parse", "var", key, "value", value, "err", err)
+	exit(1)
+}
+
+// exit is os.Exit, replaced in tests.
+var exit = os.Exit
