@@ -1,4 +1,4 @@
-.PHONY: up down reset ps logs psql redis-cli seed experiment
+.PHONY: up down reset ps logs psql redis-cli seed experiment e2e
 
 PYTHON ?= python3
 SKUS   ?= 1
@@ -36,3 +36,7 @@ seed:
 ## run one experiment configuration end to end (make experiment CONFIG=experiments/e1-spike.toml)
 experiment:
 	$(PYTHON) harness/run_experiment.py $(CONFIG)
+
+## end-to-end checks on the compose stack; wipes its data (make e2e, or make e2e SECTIONS="basic rollback")
+e2e: up
+	scripts/e2e.sh $(SECTIONS)

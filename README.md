@@ -13,6 +13,17 @@ make down      # stop, keep data
 make reset     # stop and wipe volumes (re-runs schema + queue definitions)
 ```
 
+## End-to-end check
+
+Before merging a PR, run the whole order path on compose (Order API → Inventory → RabbitMQ →
+Worker → Postgres). It wipes the stack's data, needs `curl` and `jq`, and takes about a minute.
+Inventory must run the default `lua` strategy.
+
+```bash
+make e2e                               # all sections; exits non-zero if any check fails
+make e2e SECTIONS="basic rollback"     # some of: basic oversell samekey ratelimit outage rollback metrics
+```
+
 ## Running an experiment
 
 Every experiment uses the same harness, so variants are measured with the same workload,
