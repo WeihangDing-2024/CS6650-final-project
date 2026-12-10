@@ -24,3 +24,9 @@ results/
 
 # local-only notes
 docs/
+
+# terraform (deploy/aws): state lives on the machine that deployed
+.terraform/
+*.tfstate
+*.tfstate.*
+deploy/aws/terraform.tfvars

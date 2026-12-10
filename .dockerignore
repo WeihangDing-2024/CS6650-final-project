@@ -17,3 +17,8 @@ infra/
 docker-compose.yml
 Makefile
 README.md
+# deploy/aws/.terraform holds hundreds of MB of Terraform providers; sending
+# them with every build made each image take minutes (#32).
+deploy/
+harness/
+experiments/
