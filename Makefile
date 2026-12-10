@@ -40,3 +40,6 @@ experiment:
 ## one order through the whole path; leaves existing data alone (python scripts/smoke.py --aws for AWS)
 smoke:
 	$(PYTHON) scripts/smoke.py
+## end-to-end checks on the compose stack; wipes its data (make e2e, or make e2e SECTIONS="basic rollback")
+e2e: up
+	scripts/e2e.sh $(SECTIONS)

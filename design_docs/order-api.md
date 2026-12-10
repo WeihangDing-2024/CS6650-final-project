@@ -155,7 +155,7 @@ and the RED metrics can't see it. Values: `reserved`, `replayed`, `sold_out`, `l
 | `REDIS_POOL_SIZE` | `100` | connections per instance |
 | `REDIS_TIMEOUT` | `200ms` | per Redis call |
 | `INVENTORY_URL` | `http://localhost:8082` | Inventory ALB |
-| `INVENTORY_TIMEOUT` | `1s` | per Inventory call |
+| `INVENTORY_TIMEOUT` | `2s` | per Inventory call; must be longer than Inventory's `MQ_CONFIRM_TIMEOUT` (1s) plus its Lua time, or the Order API gives up before Inventory can answer `MQ_TIMEOUT` and releases the in-flight lock while Inventory is still working |
 | `IDEM_TTL` | `24h` | how long an idempotency record is kept |
 | `IDEM_LOCK_TTL` | `INVENTORY_TIMEOUT` + 1s | how long the in-flight lock lives if its holder dies; must be longer than `INVENTORY_TIMEOUT` + `REDIS_TIMEOUT` (checked at startup) |
 | `RATE_LIMIT_MODE` | `local` | `local` / `redis` / `off`, see below |

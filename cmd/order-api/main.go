@@ -71,7 +71,7 @@ func main() {
 	// ---- 4. Order API config ---------------------------------------------------
 	cfg := orderapi.Config{
 		RedisTimeout:     platform.EnvDuration("REDIS_TIMEOUT", 200*time.Millisecond), // Redis normally answers in ~1 ms
-		InventoryTimeout: platform.EnvDuration("INVENTORY_TIMEOUT", time.Second),      // Lua + waiting for the MQ confirm
+		InventoryTimeout: platform.EnvDuration("INVENTORY_TIMEOUT", 2*time.Second),    // > Inventory's MQ_CONFIRM_TIMEOUT (1s) + Lua
 		IdemTTL:          platform.EnvDuration("IDEM_TTL", 24*time.Hour),              // how long a retry is recognised
 	}
 	// In-flight lock per Idempotency-Key: one Inventory call plus a margin for
