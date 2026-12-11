@@ -22,6 +22,9 @@ COMPOSE_FILE=docker-compose.yml:compose.aws.yml
 REDIS_MAXMEMORY=${redis_maxmemory}
 DATA_SERVICES="${services}"
 EOF
+# Replica addresses for Prometheus, written by the harness over ssh as ec2-user
+# (infra/prometheus/prometheus.aws.yml). Made here so Docker does not create it as root.
+mkdir -p prom-targets
 chown -R ec2-user:ec2-user /opt/flashsale
 
 docker compose up -d --wait ${services}

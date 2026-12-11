@@ -59,9 +59,18 @@ duration_s = 0
 # The Inventory strategy must be set here and not from the shell: reconciliation
 # reads the remaining stock from the store that strategy uses (default lua), and
 # the experiment stops if the running Inventory uses a different one.
+# On AWS (deploy/aws/experiment.py) only order-api, inventory and worker can be
+# set; Terraform applies them before the run, and they stay until the next config.
+
+# AWS only: replicas per ECS service. A service left out gets the Terraform
+# default (deploy/aws/variables.tf). Locally the experiment stops if this is set.
+# [replicas]
+# order-api = 4
+# inventory = 2
 
 # Stop ("stop" = docker compose stop) or kill ("kill" = SIGKILL) one compose service
-# at_s seconds into each run, and start it again duration_s later. Example:
+# at_s seconds into each run, and start it again duration_s later. On AWS only the
+# data host's services (redis, rabbitmq, postgres, ...). Example:
 # [fault]
 # service = "postgres"
 # action = "stop"

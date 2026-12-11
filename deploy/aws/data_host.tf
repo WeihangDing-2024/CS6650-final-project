@@ -9,7 +9,7 @@ locals {
   repo_root = "${path.module}/../.."
 
   # The Go services run on ECS, so only these start here.
-  data_services = "redis rabbitmq postgres prometheus grafana redis-exporter postgres-exporter"
+  data_services = "redis rabbitmq postgres prometheus grafana redis-exporter postgres-exporter cadvisor"
 
   data_files = merge(
     {

@@ -17,5 +17,6 @@ tar -cf - docker-compose.yml infra -C deploy/aws compose.aws.yml |
     cd /opt/flashsale
     tar -xf -
     find docker-compose.yml compose.aws.yml infra -type f -exec sed -i "s/\r$//" {} +
+    mkdir -p prom-targets
     set -a; . ./.env; set +a
     docker compose up -d --wait $DATA_SERVICES'

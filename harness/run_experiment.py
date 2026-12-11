@@ -23,6 +23,10 @@ before it changes a service setting or starts a run.
 Usage (stack running: make up):
   python harness/run_experiment.py experiments/smoke.toml [--repeats 1]
 
+On AWS (deploy/aws): python deploy/aws/experiment.py experiments/<name>.toml
+applies the config's [services] and [replicas] with Terraform and runs this
+script on the load generator with HARNESS_TARGET=aws (harness/aws.py).
+
 Output, under results/<name>/<UTC start time>/:
   config.toml            the config as run
   meta.json              git commit, versions, container state
@@ -64,6 +68,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import aws  # noqa: E402  (harness/aws.py: the AWS deployment)
 import expconfig  # noqa: E402
 import export_metrics  # noqa: E402
 import reconcile  # noqa: E402
@@ -86,6 +91,9 @@ def log(msg):
 # ---- docker compose ------------------------------------------------------------
 
 def compose(args, override=None):
+    if aws.ENABLED:  # only [fault] gets here on AWS: a data host service
+        aws.compose(args)
+        return
     cmd = ["docker", "compose"]
     if override:
         cmd += ["-f", str(ROOT / "docker-compose.yml"), "-f", str(override)]
@@ -102,7 +110,11 @@ def write_override(services, path):
 
 def running_strategy():
     """INVENTORY_STRATEGY of the running inventory container; None when it
-    cannot be read (e.g. Inventory does not run under this docker compose)."""
+    cannot be read (e.g. Inventory does not run under this docker compose).
+    On AWS: of the Inventory service on ECS."""
+    if aws.ENABLED:
+        return aws.inventory_strategy(aws.state())
+
     def out(cmd):
         return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30, check=True).stdout
     try:
@@ -156,20 +168,34 @@ def reachable(fn):
         return False
 
 
-def preflight(cfg):
-    host, port = INVENTORY_ADDR.rsplit(":", 1)
+def preflight(cfg, refresher=None):
+    """refresher: aws.TargetRefresher on AWS, else None."""
     checks = {
         f"Order API {cfg['host']}/healthz": lambda: http_get(cfg["host"] + "/healthz"),
-        f"Inventory {INVENTORY_ADDR} (port open)": lambda: socket.create_connection((host, int(port)), 3).close(),
-        f"Worker {WORKER_URL}/healthz": lambda: http_get(WORKER_URL + "/healthz"),
         f"RabbitMQ API {seed.RABBITMQ_API}": lambda: http_get(seed.RABBITMQ_API + "/api/overview", auth=True),
         f"Prometheus {export_metrics.PROMETHEUS_URL}": lambda: urllib.request.urlopen(
             export_metrics.PROMETHEUS_URL + "/-/ready", timeout=3).close(),
     }
+    if not aws.ENABLED:  # on AWS, Inventory and the Worker are checked through ECS below
+        host, port = INVENTORY_ADDR.rsplit(":", 1)
+        checks[f"Inventory {INVENTORY_ADDR} (port open)"] = \
+            lambda: socket.create_connection((host, int(port)), 3).close()
+        checks[f"Worker {WORKER_URL}/healthz"] = lambda: http_get(WORKER_URL + "/healthz")
     down = [name for name, fn in checks.items() if not reachable(fn)]
     if down:
-        sys.exit("not reachable: " + "; ".join(down) + "\nStart the stack with `make up`. If inventory exited at "
-                 "startup (RabbitMQ was not ready yet), run `make up` again.")
+        sys.exit("not reachable: " + "; ".join(down) + (
+            "\nCheck the deployment: `terraform -chdir=deploy/aws output`, then `python scripts/smoke.py --aws`."
+            if aws.ENABLED else
+            "\nStart the stack with `make up`. If inventory exited at startup (RabbitMQ was not ready yet), "
+            "run `make up` again."))
+    if aws.ENABLED:
+        problems = aws.check(cfg, aws.state())
+        if problems:
+            sys.exit("the AWS deployment does not match this configuration:\n  " + "\n  ".join(problems)
+                     + "\nStart the experiment with deploy/aws/experiment.py: it applies the configuration "
+                       "with Terraform first.")
+        docs = refresher.refresh()
+        aws.wait_until_scraped(export_metrics.PROMETHEUS_URL, docs, log)
     try:
         targets = http_get(export_metrics.PROMETHEUS_URL + "/api/v1/targets")["data"]["activeTargets"]
         bad = sorted(t["labels"]["job"] for t in targets if t["health"] != "up")
@@ -236,7 +262,10 @@ def run_locust(cfg, cfg_path, run_dir, tag):
     # through a small thread pool whose answers wait behind everything else when
     # the client is busy: measured locally, the first 1,000 requests of a spike
     # had a median latency of 3.5 s instead of 0.13 s. A direct lookup is
-    # immediate for localhost or an IP address.
+    # immediate for localhost or an IP address, and for a name in a local DNS
+    # cache (the AWS load generator: deploy/aws/loadgen.sh). While a lookup
+    # waits, the whole process waits: a slow resolver stalls the client, which
+    # the dns_drops column catches on AWS.
     env.setdefault("GEVENT_RESOLVER", "block")
     with open(run_dir / "locust.log", "w") as out:
         p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -283,6 +312,7 @@ def one_run(cfg, cfg_path, out_dir, i, strategy):
     seed.reset_postgres(skus, cfg["stock"]["per_sku"])
     seed.reset_redis(skus, cfg["stock"]["per_sku"])
 
+    dns_drops_before = aws.dns_drops() if aws.ENABLED else None
     t0 = time.time()
     fault = Fault(cfg["fault"], t0) if cfg["fault"] else None
     if fault:
@@ -292,6 +322,7 @@ def one_run(cfg, cfg_path, out_dir, i, strategy):
             f"then the run waits for the last ones to finish)")
         run_locust(cfg, cfg_path, run_dir, tag)
         t_load_end = time.time()
+        dns_drops_after = aws.dns_drops() if aws.ENABLED else None
         if fault:
             fault.load_ended.set()
             fault.join()  # a stopped service comes back at its planned time
@@ -309,7 +340,8 @@ def one_run(cfg, cfg_path, out_dir, i, strategy):
     time.sleep(10)  # let Prometheus scrape the end of the window
     t_end = time.time()
     counts = export_metrics.export(t0 - 15, t_end, run_dir / "metrics.csv",
-                                   extra=cfg["metrics"]["extra"], step=cfg["metrics"]["step_s"], t0=t0)
+                                   extra={**(aws.EXTRA_QUERIES if aws.ENABLED else {}), **cfg["metrics"]["extra"]},
+                                   step=cfg["metrics"]["step_s"], t0=t0)
     empty = sorted(k for k, n in counts.items() if n == 0)
     if empty:
         log(f"run {i}: no Prometheus data for {', '.join(empty)}")
@@ -319,6 +351,8 @@ def one_run(cfg, cfg_path, out_dir, i, strategy):
     if start is not None:
         write_rate(requests, cfg, start, run_dir / "rate.csv")
     numbers = client_numbers(run_dir, requests, cfg, start)
+    if dns_drops_before is not None and dns_drops_after is not None:
+        numbers["dns_drops"] = dns_drops_after - dns_drops_before
     warnings = load_warnings(numbers)
     for w in warnings:
         log(f"run {i}: WARNING: {w}")
@@ -459,6 +493,10 @@ def load_warnings(n):
                    f"more than {LATE_MS} ms late, so the load applied was lower than configured "
                    f"(rate.csv shows when); client latencies then include time the busy client "
                    f"took to read answers, so compare with the Order API's own latency in metrics.csv")
+    if n.get("dns_drops"):
+        out.append(f"{n['dns_drops']} packets to the VPC DNS resolver were dropped during the load "
+                   f"(linklocal_allowance_exceeded): each dropped lookup stops a Locust process for "
+                   f"seconds, so the load applied and the client latencies of this run are not reliable")
     if n["no_connection"]:
         out.append(f"{n['no_connection']} requests got no connection: the Order API was down, "
                    f"or the client ran out of connections or ports")
@@ -516,15 +554,23 @@ def meta(cfg):
             return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30).stdout.strip()
         except Exception as e:
             return f"error: {e}"
+    if aws.ENABLED:
+        # The load generator has a copy of the files, not the repository:
+        # deploy/aws/experiment.py passes the commit along.
+        git_commit, git_dirty = os.getenv("GIT_COMMIT", "unknown"), os.getenv("GIT_DIRTY") == "1"
+        deployment = {"target": "aws", **aws.meta()}
+    else:
+        git_commit, git_dirty = out(["git", "rev-parse", "HEAD"]), bool(out(["git", "status", "--porcelain"]))
+        deployment = {"target": "local", "containers": out(["docker", "compose", "ps", "--format", "json"])}
     return {
         "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "git_commit": out(["git", "rev-parse", "HEAD"]),
-        "git_dirty": bool(out(["git", "status", "--porcelain"])),
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
         "python": platform.python_version(),
         # not `import locust`: that would gevent-patch this process, threads included
         "locust": importlib.metadata.version("locust"),
         "host_os": platform.platform(),
-        "containers": out(["docker", "compose", "ps", "--format", "json"]),
+        **deployment,
         "config": cfg,
     }
 
@@ -535,11 +581,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config", help="experiments/<name>.toml")
     ap.add_argument("--repeats", type=int, help="override the config's repeats (e.g. 1 for a quick try)")
+    ap.add_argument("--host", help="override the config's host (the Order API), e.g. the AWS load balancer")
     args = ap.parse_args()
 
     cfg = expconfig.load(args.config)
     if args.repeats:
         cfg["repeats"] = args.repeats
+    if args.host:
+        cfg["host"] = args.host.rstrip("/")
+    if cfg["replicas"] and not aws.ENABLED:
+        sys.exit("[replicas] applies on AWS only (deploy/aws/experiment.py); locally each service runs once")
     strategy = configured_strategy(cfg)
     out_dir = ROOT / "results" / cfg["name"] / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir.mkdir(parents=True)
@@ -547,9 +598,10 @@ def main():
     shutil.copyfile(args.config, cfg_path)
     log(f"{cfg['name']}: {cfg['repeats']} run(s) -> {out_dir.relative_to(ROOT)}")
 
-    preflight(cfg)
+    refresher = aws.TargetRefresher(log) if aws.ENABLED else None
+    preflight(cfg, refresher)
     override = None
-    if cfg["services"]:
+    if cfg["services"] and not aws.ENABLED:  # on AWS, Terraform applied them (preflight checked)
         if "INVENTORY_STRATEGY" not in cfg["services"].get("inventory", {}):
             # Applying the settings below starts Inventory again with the
             # compose default, so a strategy set from the shell would be
@@ -562,6 +614,8 @@ def main():
     (out_dir / "meta.json").write_text(json.dumps(meta(cfg), indent=2) + "\n")
 
     rows, not_ok = [], []
+    if refresher:
+        refresher.start()
     try:
         have = running_strategy()
         if have is None:
@@ -580,6 +634,8 @@ def main():
             if i < cfg["repeats"]:
                 time.sleep(cfg["cooldown_s"])
     finally:
+        if refresher:
+            refresher.stop()
         if rows:
             write_summary(rows, out_dir / "summary.csv")
         if override:

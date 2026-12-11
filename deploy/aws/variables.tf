@@ -53,6 +53,30 @@ variable "redis_maxmemory" {
   default     = "3gb"
 }
 
+# ---- load generator (loadgen.tf) ---------------------------------------------
+
+variable "loadgen_count" {
+  description = "1 = create the load generator that runs the experiment harness (deploy/aws/experiment.py); 0 = none."
+  type        = number
+  default     = 1
+  validation {
+    condition     = contains([0, 1], var.loadgen_count)
+    error_message = "loadgen_count must be 0 or 1."
+  }
+}
+
+variable "loadgen_instance_type" {
+  description = "Runs Locust. Each Locust process uses one core (workload.processes in the experiment config)."
+  type        = string
+  default     = "c5.large"
+}
+
+variable "loadgen_instance_profile" {
+  description = "Instance profile of the load generator: the harness reads the ECS services with it. Learner Lab provides LabInstanceProfile (LabRole)."
+  type        = string
+  default     = "LabInstanceProfile"
+}
+
 # ---- services on ECS ---------------------------------------------------------
 # Replica counts are the knob for the horizontal-scaling experiment. Set all
 # three to 0 to stop paying for Fargate between sessions without destroying.
