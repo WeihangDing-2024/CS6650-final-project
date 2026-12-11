@@ -65,9 +65,11 @@ resource "aws_instance" "data" {
   user_data_base64 = base64gzip("#cloud-config\n${yamlencode(local.cloud_config)}")
 
   # Changed files reach the host through sync.sh, not by replacing it (that
-  # would throw away the Postgres and Redis data).
+  # would throw away the Postgres and Redis data). A stopped instance (Learner
+  # Lab stops it when a session ends) has no public IP, and the provider then
+  # reads associate_public_ip_address as false and plans a replacement.
   lifecycle {
-    ignore_changes = [ami, user_data_base64]
+    ignore_changes = [ami, user_data_base64, associate_public_ip_address]
   }
 
   tags = { Name = "${var.name}-data" }

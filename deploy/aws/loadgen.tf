@@ -73,8 +73,10 @@ resource "aws_instance" "loadgen" {
   # every run and copies the harness over again.
   user_data_replace_on_change = true
 
+  # associate_public_ip_address: as for the data host (data_host.tf), a stopped
+  # instance would otherwise be replaced.
   lifecycle {
-    ignore_changes = [ami]
+    ignore_changes = [ami, associate_public_ip_address]
   }
 
   tags = { Name = "${var.name}-loadgen" }

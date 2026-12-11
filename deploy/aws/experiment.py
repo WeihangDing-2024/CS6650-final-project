@@ -243,7 +243,11 @@ def main():
             log(f"=== {i}/{len(configs)}: {config.as_posix()}")
             outputs = deploy(expconfig.load(ROOT / config), Path(tmp))
             if not outputs.get("loadgen_public_ip"):
-                sys.exit("no load generator: apply with loadgen_count = 1 (the default)")
+                sys.exit("the load generator has no public IP. Learner Lab stops the instances when a session "
+                         "ends; start them, then run this again:\n  aws ec2 start-instances --region "
+                         f"{outputs.get('region', 'us-west-2')} --instance-ids <data host> <load generator>\n"
+                         "(their ids: terraform -chdir=deploy/aws state show aws_instance.data / 'aws_instance.loadgen[0]'). "
+                         "With loadgen_count = 0 there is no load generator at all.")
             if lg is None or lg.ip != outputs["loadgen_public_ip"]:
                 lg = Loadgen(outputs["loadgen_public_ip"], outputs["ssh_key_path"])
                 sync(lg, configs, outputs["ssh_key_path"])
