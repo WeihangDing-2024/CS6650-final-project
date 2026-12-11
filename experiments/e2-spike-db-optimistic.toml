@@ -1,0 +1,46 @@
+# E2 sell-out spike (Postgres optimistic lock): does the strategy sell exactly the stock it has?
+# Run on AWS: python deploy/aws/experiment.py experiments/e2-spike-db-optimistic.toml
+# Field reference: experiments/smoke.toml.
+#
+# The step-load pilots never sold out (more stock than buyers), so their
+# oversold = 0 did not test anything: overselling can only happen when buyers
+# race for the last units. Here 10,000 buyers arrive at t = 0 for 100 units of
+# one sku and retry with the same Idempotency-Key, the report's worst case for
+# correctness (Section 6; 10,000 instead of 50,000 buyers: one load generator
+# keeps about 4,000 requests in flight, the rest wait in the client).
+# Rate limiter off, so every request reaches Inventory.
+# Three runs: whether a race shows up varies from run to run.
+#
+# Expected: exactly 100 accepted, oversold = 0.
+# Same workload for e2-spike-lua, -db-lock, -db-optimistic and -naive.
+
+repeats = 3
+
+[stock]
+skus = 1
+per_sku = 100
+
+[workload]
+buyers = 10000
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0            # longer than the Order API's INVENTORY_TIMEOUT (2 s)
+processes = 2
+max_in_flight = 2000       # per process
+
+[shape]
+kind = "spike"
+duration_s = 0             # all buyers at t = 0
+
+[services]
+order-api = { RATE_LIMIT_MODE = "off" }
+inventory = { INVENTORY_STRATEGY = "db-optimistic" }
+
+[drain]
+timeout_s = 300
+
+[metrics.extra]
+# db-optimistic only; exported in every E2 config so the CSVs have the same columns
+inventory_optimistic_retries_per_s = 'sum(rate(inventory_optimistic_retries_total[15s]))'
+inventory_optimistic_exhausted_per_s = 'sum(rate(inventory_optimistic_exhausted_total[15s]))'
