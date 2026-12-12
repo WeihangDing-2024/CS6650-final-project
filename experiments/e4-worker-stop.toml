@@ -1,0 +1,37 @@
+# E4 failure (the only Worker stopped): e4-worker-kill with `docker compose stop` (SIGTERM) instead of SIGKILL.
+# Run: python harness/run_experiment.py experiments/e4-worker-stop.toml
+# Field reference: experiments/smoke.toml.
+#
+# The load of e4-postgres-stop: a steady 200 buyers per second for 120 s and
+# 20,000 in stock, so orders keep being accepted during the outage.
+# The Worker is stopped at 10 s and started again 60 s later.
+#
+# Expected: as e4-worker-kill.
+
+[stock]
+skus = 1
+per_sku = 20000
+
+[workload]
+buyers = 0
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "soak"
+rps = 200
+duration_s = 120
+
+[services]
+order-api = { INVENTORY_TIMEOUT = "2s" }
+
+[fault]
+service = "worker"
+action = "stop"
+at_s = 10
+duration_s = 60
+
+[drain]
+timeout_s = 600

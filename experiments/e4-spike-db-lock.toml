@@ -1,0 +1,30 @@
+# E4 backlog (burst, stock in Postgres): e4-spike-lua with Inventory on db-lock (row lock in Postgres).
+# Run: python harness/run_experiment.py experiments/e4-spike-db-lock.toml
+# Field reference: experiments/smoke.toml.
+#
+# Same load as e4-spike-lua. The orders still go through the queue and the Worker, so this compares where
+# the stock lives, not having a queue against not having one.
+#
+# Expected: no oversell; slower than e4-spike-lua, because every buyer waits for the same row.
+
+[stock]
+skus = 1
+per_sku = 20000
+
+[workload]
+buyers = 20000
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "spike"
+duration_s = 0
+
+[services]
+order-api = { INVENTORY_TIMEOUT = "2s", RATE_LIMIT_MODE = "off" }
+inventory = { INVENTORY_STRATEGY = "db-lock" }
+
+[drain]
+timeout_s = 300

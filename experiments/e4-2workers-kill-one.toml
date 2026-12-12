@@ -1,0 +1,40 @@
+# E4 failure (one of two Workers killed): what does a second Worker change?
+# Run: harness/with_compose.sh experiments/compose/e4-2workers-kill-one.yml \
+#          python harness/run_experiment.py experiments/e4-2workers-kill-one.toml
+# Field reference: experiments/smoke.toml.
+#
+# The load and the fault of e4-worker-kill, with a second Worker container
+# (worker-b, 10 concurrent writes like the first) added by the compose file above.
+# [fault] names the service "worker", so only the first Worker is killed.
+# `compose` below names that file: started any other way, the experiment stops
+# instead of measuring the default stack. No [services] here: the harness applies
+# them without the added file, so the Order API settings are in that file instead.
+#
+# Expected: the other Worker takes over; no order lost and no queue builds up.
+
+compose = "experiments/compose/e4-2workers-kill-one.yml"
+
+[stock]
+skus = 1
+per_sku = 20000
+
+[workload]
+buyers = 0
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "soak"
+rps = 200
+duration_s = 120
+
+[fault]
+service = "worker"
+action = "kill"
+at_s = 10
+duration_s = 60
+
+[drain]
+timeout_s = 600

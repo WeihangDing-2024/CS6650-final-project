@@ -1,0 +1,36 @@
+# E4 probe, one run: RabbitMQ stopped for 20 s. Which services come back on their own?
+# Run: python harness/run_experiment.py experiments/e4-probe-rabbitmq-stop.toml
+# Field reference: experiments/smoke.toml.
+#
+# 50 buyers per second for 60 s; rabbitmq gets `docker compose stop` at 10 s and is
+# started again 20 s later. A small first look, not a measurement: one run.
+
+repeats = 1
+
+[stock]
+skus = 1
+per_sku = 20000
+
+[workload]
+buyers = 0
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "soak"
+rps = 50
+duration_s = 60
+
+[services]
+order-api = { INVENTORY_TIMEOUT = "2s" }
+
+[fault]
+service = "rabbitmq"
+action = "stop"
+at_s = 10
+duration_s = 20
+
+[drain]
+timeout_s = 300
