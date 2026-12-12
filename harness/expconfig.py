@@ -49,6 +49,10 @@ DEFAULTS = {
     # {"order-api": {"RATE_LIMIT_MODE": "off"}}. Applied with a docker compose
     # override file; the defaults are restored when the experiment ends.
     "services": {},
+    # AWS only (deploy/aws/experiment.py): replicas per ECS service, e.g.
+    # {"order-api": 4, "inventory": 2}. A service left out runs the Terraform
+    # default (variables.tf: order_api_count, inventory_count, worker_count).
+    "replicas": {},
     # Optional: stop or kill one compose service in the middle of each run.
     # {"service": "postgres", "action": "stop", "at_s": 10, "duration_s": 60}
     "fault": {},
@@ -65,6 +69,7 @@ RETRY_POLICIES = ("none", "same_key", "new_key")
 SHAPES = ("spike", "step", "soak")
 FAULT_ACTIONS = ("stop", "kill")
 FAULT_KEYS = {"service", "action", "at_s", "duration_s"}
+REPLICA_SERVICES = ("order-api", "inventory", "worker")
 
 
 def load(path=None):
@@ -120,7 +125,7 @@ def _merge(base, user, where):
         if key not in base:
             raise ValueError(f"unknown config key {where}{key!r}")
         # Free-form tables: take them as given.
-        if key in ("services", "fault", "extra"):
+        if key in ("services", "replicas", "fault", "extra"):
             base[key] = value
         elif isinstance(base[key], dict):
             if not isinstance(value, dict):
@@ -147,6 +152,10 @@ def _validate(cfg):
         problems.append("soak needs shape.rps > 0 and shape.duration_s > 0")
     if s["kind"] == "step" and (s["steps"] < 1 or s["step_s"] <= 0 or min(step_rates(cfg)) <= 0):
         problems.append("step needs steps >= 1, step_s > 0 and every step's rate > 0")
+    for svc, n in cfg["replicas"].items():
+        if svc not in REPLICA_SERVICES or not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            problems.append(f"replicas: want {{service = count >= 1}} for services in {REPLICA_SERVICES}, "
+                            f"got {svc} = {n!r}")
     if f:
         if set(f) != FAULT_KEYS:
             problems.append(f"fault needs exactly the keys {sorted(FAULT_KEYS)}")

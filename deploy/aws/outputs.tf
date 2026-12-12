@@ -43,6 +43,15 @@ output "rabbitmq_ui_url" {
   value = "http://${aws_instance.data.public_ip}:15672"
 }
 
+output "loadgen_public_ip" {
+  description = "Load generator (deploy/aws/experiment.py). Changes after a Learner Lab restart, like the data host's."
+  value       = var.loadgen_count > 0 ? aws_instance.loadgen[0].public_ip : null
+}
+
+output "loadgen_ssh" {
+  value = var.loadgen_count > 0 ? "ssh -i ${pathexpand(var.ssh_key_path)} ec2-user@${aws_instance.loadgen[0].public_ip}" : null
+}
+
 output "ecs_cluster" {
   value = aws_ecs_cluster.main.name
 }

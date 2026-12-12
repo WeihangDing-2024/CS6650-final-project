@@ -1,0 +1,45 @@
+# E2 pilot 2 (Redis vs database only): Redis Lua with 1 vCPU per Fargate task.
+# Run on AWS: python deploy/aws/experiment.py experiments/e2-pilot2-lua.toml
+# Field reference: experiments/smoke.toml. First pilot: e2-pilot-lua.toml.
+#
+# In the first pilot the Inventory task (0.5 vCPU) ran out of CPU at ~1,200 rps
+# while Redis used under half a core, so that run measured the task size, not
+# Redis. This one runs with task_cpu = 1024 (deploy/aws/terraform.tfvars; meta.json
+# records each service's CPU) and goes twice as far, to see what saturates
+# next: Inventory, Redis, the data host (2 vCPU for Redis, RabbitMQ and
+# Postgres together) or the load generator (late_attempts in summary.csv).
+#
+# Otherwise as e2-pilot-lua.toml: one hot sku, no retries (the load applied is
+# the configured rate), rate limiter off, more stock than buyers.
+
+repeats = 1
+
+[stock]
+skus = 1
+per_sku = 800000           # > the 660,000 buyers of the whole run
+
+[workload]
+buyers = 0                 # no limit: buyers keep arriving until the last step ends
+retry = "none"
+timeout_s = 3.0            # longer than the Order API's INVENTORY_TIMEOUT (2 s)
+processes = 2              # the load generator (c5.large) has 2 cores
+max_in_flight = 2000       # per process
+
+[shape]
+kind = "step"
+rps_start = 400
+rps_step = 400
+step_s = 30
+steps = 10                 # 400 .. 4,000 buyers/s, 5 minutes
+
+[services]
+order-api = { RATE_LIMIT_MODE = "off" }
+inventory = { INVENTORY_STRATEGY = "lua" }
+
+[drain]
+timeout_s = 1800           # one Worker writes ~1,000 orders/s: up to ~10 minutes of backlog
+
+[metrics.extra]
+# db-optimistic only; exported in every E2 config so the CSVs have the same columns
+inventory_optimistic_retries_per_s = 'sum(rate(inventory_optimistic_retries_total[15s]))'
+inventory_optimistic_exhausted_per_s = 'sum(rate(inventory_optimistic_exhausted_total[15s]))'

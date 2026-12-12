@@ -1,0 +1,46 @@
+# E2 spread (Redis Lua): the step load of the hot-sku pilots, with traffic spread
+# over 100 skus instead of one.
+# Run on AWS: python deploy/aws/experiment.py experiments/e2-spread-lua.toml
+# Field reference: experiments/smoke.toml.
+#
+# On one hot sku both database strategies broke at 150-200 rps (every request
+# on the same row) while lua held ~2,000-2,400 rps. Spread over 100 skus the
+# database strategies no longer contend on one row, so this shows whether
+# Redis is still worth it when there is no hot item. Same range for all three
+# strategies (e2-spread-lua, -db-lock, -db-optimistic), compared step by step.
+#
+# As in the pilots: no retries (the load applied is the configured rate), rate
+# limiter off, more stock than buyers, task_cpu = 1024 (deploy/aws/terraform.tfvars).
+# One run.
+
+repeats = 1
+
+[stock]
+skus = 100
+per_sku = 6000             # ~4,950 buyers per sku on average (495,000 over 100 skus)
+
+[workload]
+buyers = 0                 # no limit: buyers keep arriving until the last step ends
+retry = "none"
+timeout_s = 3.0            # longer than the Order API's INVENTORY_TIMEOUT (2 s)
+processes = 2
+max_in_flight = 2000       # per process
+
+[shape]
+kind = "step"
+rps_start = 300
+rps_step = 300
+step_s = 30
+steps = 10                 # 300 .. 3,000 buyers/s, 5 minutes
+
+[services]
+order-api = { RATE_LIMIT_MODE = "off" }
+inventory = { INVENTORY_STRATEGY = "lua" }
+
+[drain]
+timeout_s = 1800           # one Worker writes ~1,150 orders/s: lua leaves a backlog
+
+[metrics.extra]
+# db-optimistic only; exported in every E2 config so the CSVs have the same columns
+inventory_optimistic_retries_per_s = 'sum(rate(inventory_optimistic_retries_total[15s]))'
+inventory_optimistic_exhausted_per_s = 'sum(rate(inventory_optimistic_exhausted_total[15s]))'

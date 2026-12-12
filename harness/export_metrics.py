@@ -37,6 +37,8 @@ DEFAULT_QUERIES = {
     # Inventory
     "inventory_req_per_s_by_status": f"sum by (status) (rate(http_requests_total{{{_RESERVE}}}[15s]))",
     "inventory_p99_s": f"histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{{{_RESERVE}}}[15s])))",
+    # CPU cores each replica of a Go service uses (Go's process collector)
+    "service_cpu_cores": 'sum by (job, instance) (rate(process_cpu_seconds_total{job=~"order-api|inventory|worker"}[15s]))',
     # RabbitMQ: main / retry / DLQ
     "queue_messages": 'sum by (queue) (rabbitmq_queue_messages{queue=~"order.reserved.*"})',
     "queue_unacked": 'sum by (queue) (rabbitmq_queue_messages_unacked{queue=~"order.reserved.*"})',

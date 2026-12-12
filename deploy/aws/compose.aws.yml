@@ -15,7 +15,29 @@ services:
     command: ["redis-server", "/etc/redis/redis.conf", "--maxmemory", "${REDIS_MAXMEMORY:-3gb}"]
   rabbitmq: *restart
   postgres: *restart
-  prometheus: *restart
+  prometheus:
+    <<: *restart
+    volumes:
+      # Scrapes the ECS replicas from the address files the harness writes
+      # into prom-targets/ (infra/prometheus/prometheus.aws.yml).
+      - ./infra/prometheus/prometheus.aws.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prom-targets:/etc/prometheus/targets:ro
   grafana: *restart
   redis-exporter: *restart
   postgres-exporter: *restart
+
+  # CPU and memory per container, so a run shows whether Redis, Postgres or
+  # RabbitMQ is the one using up the data host.
+  cadvisor:
+    <<: *restart
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    command: ["--docker_only=true", "--housekeeping_interval=5s",
+              "--disable_metrics=disk,diskIO,tcp,udp,percpu,sched,process,hugetlb,referenced_memory,cpu_topology,resctrl"]
+    privileged: true
+    devices: ["/dev/kmsg"]
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro

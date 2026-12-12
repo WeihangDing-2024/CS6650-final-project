@@ -28,6 +28,8 @@ python scripts/smoke.py --aws    # the AWS deployment, see deploy/aws/README.md
 
 Order API and Inventory behind ALBs, all three services on ECS Fargate with a replica count each,
 storage on one EC2 host: [deploy/aws/README.md](deploy/aws/README.md).
+Experiments run there with the same configs, from a load generator inside the VPC:
+`python deploy/aws/experiment.py experiments/<name>.toml` ([deploy/aws/README.md](deploy/aws/README.md#run-an-experiment)).
 
 ## End-to-end check
 
@@ -127,9 +129,11 @@ internal/orderapi/        Order API (owner A): create.go (POST /orders), get.go 
 internal/worker/          Worker (owner C): message parsing, Postgres + Redis writes, RabbitMQ consumer
 scripts/publish_test.py   pretends to be Inventory: publishes OrderReserved and checks the Worker confirmed it
 scripts/smoke.py          smoke test: one order through the whole path, local or on AWS
-deploy/aws/               Terraform for AWS Learner Lab (ALB, ECS Fargate, data host)
+deploy/aws/               Terraform for AWS Learner Lab (ALB, ECS Fargate, data host, load generator);
+                          experiment.py runs an experiment there
 harness/                  test harness (owner C): run_experiment.py (run protocol), locustfile.py
-                          (workload), export_metrics.py (Prometheus -> CSV), expconfig.py (config fields)
+                          (workload), export_metrics.py (Prometheus -> CSV), expconfig.py (config fields),
+                          aws.py (the same harness against the AWS deployment)
 experiments/*.toml        one file per experiment configuration; smoke.toml documents every field
 design_docs/              design docs, by owner: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A)
 ```

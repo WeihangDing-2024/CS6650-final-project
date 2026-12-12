@@ -1,0 +1,45 @@
+# Prometheus on the AWS data host (deploy/aws/compose.aws.yml mounts it in place
+# of prometheus.yml). Same jobs as prometheus.yml, except:
+# - order-api, inventory and worker run on ECS Fargate, where every replica has
+#   its own address that changes when a task is replaced. The experiment harness
+#   (harness/aws.py) looks the addresses up in ECS and writes them to
+#   /opt/flashsale/prom-targets/<service>.json; Prometheus rereads the files
+#   when they change. Run `python harness/aws.py targets` on the load generator
+#   to write them outside an experiment.
+# - cadvisor: CPU and memory per container on the data host (Redis, Postgres, RabbitMQ).
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: rabbitmq
+    metrics_path: /metrics/per-object
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  - job_name: order-api
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/order-api.json"]
+  - job_name: inventory
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/inventory.json"]
+  - job_name: worker
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/worker.json"]
