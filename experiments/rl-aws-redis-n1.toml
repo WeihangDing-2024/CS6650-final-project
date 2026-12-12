@@ -1,0 +1,46 @@
+# Rate limit accuracy across Order API replicas on AWS (issue: multi-instance rate limiting).
+# Run on AWS: python deploy/aws/experiment.py experiments/rl-aws-*.toml
+# Field reference: experiments/smoke.toml.
+#
+# Target: the whole cluster accepts L = 400 orders/s. Offered load is a steady
+# 1200 buyers/s (3 x L) for 60 s, no client retries, stock never runs out.
+#   local     RATE_LIMIT_RPS = L on every replica: N replicas admit about N x L
+#   localdiv  RATE_LIMIT_RPS = L / N: right only if the ALB splits evenly
+#   redis     one shared counter (INCR ratelimit:<second>), RATE_LIMIT_RPS = L
+# BURST = the per-replica RPS, so the starting burst stays small; analysis skips
+# the first 5 s. Same workload in every rl-aws-* config, only mode, RPS and the
+# order-api replica count differ. Inventory 1, Worker 1 (defaults): 400 orders/s
+# is far below what they handle, so the limiter is what decides.
+#
+# This config: redis, 1 replica, RATE_LIMIT_RPS = 400 (expect 400/s).
+
+repeats = 3
+
+[stock]
+skus = 1
+per_sku = 100000000
+
+[workload]
+buyers = 0
+retry = "none"
+timeout_s = 2.0
+max_in_flight = 1500
+processes = 2
+
+[shape]
+kind = "soak"
+rps = 1200
+duration_s = 60
+
+[services]
+order-api = { RATE_LIMIT_MODE = "redis", RATE_LIMIT_RPS = "400", RATE_LIMIT_BURST = "400" }
+
+[replicas]
+order-api = 1
+
+[drain]
+timeout_s = 300
+
+[metrics.extra]
+# accepted and limited per replica: how evenly the ALB splits the load
+orderapi_outcomes_by_instance = 'sum by (instance, outcome) (rate(orders_total[15s]))'
