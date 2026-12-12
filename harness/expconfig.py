@@ -14,7 +14,7 @@ import tomllib
 DEFAULTS = {
     "name": "",  # results/<name>/...; defaults to the file name
     "repeats": 3,  # PDF run protocol: each configuration three times
-    "host": "http://localhost:8081",  # Order API
+    "host": "http://localhost:8081",  # Order API; ORDER_API_URL in the environment wins over the file
     "cooldown_s": 15,  # pause between repeats, so Prometheus rate windows don't overlap
     "stock": {
         "skus": 1,  # sku-1 .. sku-N; 1 = one hot item
@@ -49,6 +49,12 @@ DEFAULTS = {
     # {"order-api": {"RATE_LIMIT_MODE": "off"}}. Applied with a docker compose
     # override file; the defaults are restored when the experiment ends.
     "services": {},
+    # Local only: a compose file this configuration needs on top of
+    # docker-compose.yml, e.g. "experiments/compose/e4-step-2workers.yml" (more
+    # Worker containers). harness/with_compose.sh starts the stack with it; the
+    # experiment stops if the running stack is not that one, because the plain
+    # stack would run too and its result would carry this configuration's name.
+    "compose": "",
     # AWS only (deploy/aws/experiment.py): replicas per ECS service, e.g.
     # {"order-api": 4, "inventory": 2}. A service left out runs the Terraform
     # default (variables.tf: order_api_count, inventory_count, worker_count).
@@ -82,6 +88,9 @@ def load(path=None):
         if not cfg["name"]:
             cfg["name"] = os.path.splitext(os.path.basename(path))[0]
     cfg["name"] = cfg["name"] or "default"
+    # Same as the other addresses (PROMETHEUS_URL, REDIS_URL, ...): when the
+    # harness runs on another machine than the stack, the config files stay as they are.
+    cfg["host"] = os.getenv("ORDER_API_URL") or cfg["host"]
     _validate(cfg)
     return cfg
 
@@ -152,6 +161,12 @@ def _validate(cfg):
         problems.append("soak needs shape.rps > 0 and shape.duration_s > 0")
     if s["kind"] == "step" and (s["steps"] < 1 or s["step_s"] <= 0 or min(step_rates(cfg)) <= 0):
         problems.append("step needs steps >= 1, step_s > 0 and every step's rate > 0")
+    if not isinstance(cfg["compose"], str):
+        problems.append("compose must be the path of one compose file")
+    elif cfg["compose"] and cfg["services"]:
+        # [services] are applied with docker-compose.yml + an override file only,
+        # which would start those services again without the compose file.
+        problems.append("compose and [services] cannot be combined: put the service settings in the compose file")
     for svc, n in cfg["replicas"].items():
         if svc not in REPLICA_SERVICES or not isinstance(n, int) or isinstance(n, bool) or n < 1:
             problems.append(f"replicas: want {{service = count >= 1}} for services in {REPLICA_SERVICES}, "

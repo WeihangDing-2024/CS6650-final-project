@@ -23,6 +23,14 @@ Reported (0 = nothing wrong):
                       queue, so read it next to queues.dlq.
                       Negative = more orders than stock deducted.
 
+Measured, not checked (does not change the status):
+  write_delay_*_s     seconds from the stock deduction (reserved_at, carried in
+                      the message) to the Worker's insert (created_at), over the
+                      rows of the orders table: p50, p99 and max. This is how
+                      long an accepted order waited in the queue and the Worker.
+                      The two times come from two clocks (Inventory, Postgres),
+                      so they only compare on one host or on synced hosts.
+
 Status: ok; mismatch (one of the three is not 0); no_data (the clients sent no
 requests, so nothing was checked: the load did not run).
 
@@ -52,7 +60,8 @@ import seed  # noqa: E402  (scripts/seed.py)
 DEFAULT_STRATEGY = "lua"  # what Inventory uses when INVENTORY_STRATEGY is not set
 STRATEGIES = seed.REDIS_STRATEGIES + seed.POSTGRES_STRATEGIES
 # The numbers that go to summary.csv, in this order.
-NUMBERS = ("stock_sold", "orders_db", "accepted_ids", "oversold", "lost_orders", "sold_without_order")
+NUMBERS = ("stock_sold", "orders_db", "accepted_ids", "oversold", "lost_orders", "sold_without_order",
+           "write_delay_p50_s", "write_delay_p99_s", "write_delay_max_s")
 SAMPLE = 20  # lost order_ids listed in the result
 
 
@@ -71,6 +80,16 @@ def orders_in_postgres():
     """{order_id: sku_id} for every row of the orders table."""
     with psycopg.connect(seed.POSTGRES_DSN) as conn:
         return {order_id.lower(): sku for order_id, sku in conn.execute("SELECT order_id::text, sku_id FROM orders")}
+
+
+def write_delay():
+    """(p50, p99, max) of created_at - reserved_at in seconds over the orders
+    table; None each when the table is empty."""
+    with psycopg.connect(seed.POSTGRES_DSN) as conn:
+        row = conn.execute(
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY d), percentile_cont(0.99) WITHIN GROUP (ORDER BY d), "
+            "max(d) FROM (SELECT extract(epoch FROM created_at - reserved_at)::float8 AS d FROM orders) t").fetchone()
+    return [None if v is None else round(v, 3) for v in row]
 
 
 def queue_depths():
@@ -99,6 +118,7 @@ def reconcile(skus, per_sku, strategy, rows, queues):
     orders_per_sku = Counter(orders.values())
     lost = sorted(accepted - orders.keys())
     stock_sold = sum(per_sku - remaining[s] for s in skus)
+    delay_p50, delay_p99, delay_max = write_delay()
 
     result = {
         "strategy": strategy,
@@ -108,6 +128,9 @@ def reconcile(skus, per_sku, strategy, rows, queues):
         "oversold": sum(max(0, orders_per_sku[s] - per_sku, -remaining[s]) for s in skus),
         "lost_orders": len(lost),
         "sold_without_order": stock_sold - len(orders),
+        "write_delay_p50_s": delay_p50,
+        "write_delay_p99_s": delay_p99,
+        "write_delay_max_s": delay_max,
         "queues": queues,
         "lost_order_ids": lost[:SAMPLE],
         "by_sku": {s: {"remaining": remaining[s], "sold": per_sku - remaining[s], "orders": orders_per_sku[s]}
@@ -133,7 +156,8 @@ def describe(r):
     return (f"{LABELS[r['status']]}: stock sold {r['stock_sold']}, orders in Postgres {r['orders_db']}, "
             f"accepted by clients {r['accepted_ids']}; oversold {r['oversold']}, lost {r['lost_orders']}, "
             f"sold without order {r['sold_without_order']}; queues main={q['main']} retry={q['retry']} "
-            f"dlq={q['dlq']} (strategy {r['strategy']})")
+            f"dlq={q['dlq']}; write delay p50 {r['write_delay_p50_s']} s, p99 {r['write_delay_p99_s']} s, "
+            f"max {r['write_delay_max_s']} s (strategy {r['strategy']})")
 
 
 def main():
