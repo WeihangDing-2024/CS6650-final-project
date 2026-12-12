@@ -1,0 +1,44 @@
+# Order API overload experiment (owner A): where is the breaking point, and how
+# do per-instance and Redis-shared rate limiting move it, at what latency cost.
+# This configuration: per-instance token bucket, 2000 rps (one instance, so the cluster limit is 2000 too).
+#
+# Same workload in all three (ratelimit-off / -local / -redis); only [services]
+# differs. Offered load climbs 1000 -> 3800 new buyers/s in 400 steps of 20 s.
+# Stock is effectively unlimited and every buyer is new, so no answer is
+# SOLD_OUT or LIMIT_EXCEEDED: every request goes the whole way through
+# Inventory. retry = "none" measures what the system serves at each offered
+# rate, without retries adding to it.
+#
+# Run locally on one laptop (8 GB) that also runs Locust. The Order API gets
+# one core (GOMAXPROCS=1) so it saturates before the laptop does; without it
+# the machine ran out of memory and repeats drifted (12-05). Absolute numbers
+# are this laptop's; the comparison between the three modes is the result.
+# A probe with this setup put the breaking point between 2600 and 2800 rps
+# with no limit: past it latency jumps to seconds and 503s start. The limit
+# (2000) sits below it. INVENTORY_TIMEOUT = 2s is the
+# Order API default since #33; it is set here so the run does not depend on it.
+# Field reference: experiments/smoke.toml.
+
+[stock]
+skus = 1
+per_sku = 100000000
+
+[workload]
+buyers = 0
+retry = "none"
+timeout_s = 2.0
+max_in_flight = 1500
+processes = 2
+
+[shape]
+kind = "step"
+rps_start = 1000
+rps_step = 400
+step_s = 20
+steps = 8
+
+[services]
+order-api = { RATE_LIMIT_MODE = "local", RATE_LIMIT_RPS = "2000", RATE_LIMIT_BURST = "2000", INVENTORY_TIMEOUT = "2s", GOMAXPROCS = "1" }
+
+[drain]
+timeout_s = 300
