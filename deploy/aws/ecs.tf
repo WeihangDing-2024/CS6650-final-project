@@ -19,7 +19,7 @@ locals {
     order-api = merge({
       REDIS_URL         = local.redis_url
       INVENTORY_URL     = "http://${aws_lb.internal.dns_name}:8082"
-      INVENTORY_TIMEOUT = "2s" # agreed in #19; the code default is still 1s
+      INVENTORY_TIMEOUT = "2s" # agreed in #19, also the code default since #33
       RATE_LIMIT_MODE   = "local"
       RATE_LIMIT_RPS    = "1000" # local mode: per replica, so the cluster allows RPS x replicas
       RATE_LIMIT_BURST  = "2000"
