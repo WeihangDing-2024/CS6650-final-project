@@ -1,0 +1,37 @@
+# E4 backlog (one Worker, 10 concurrent writes, the default): at what rate does the Worker fall behind?
+# Run: python harness/run_experiment.py experiments/e4-step-conc10.toml
+# Field reference: experiments/smoke.toml.
+#
+# New buyers per second grow from 200 to 1,600 in 8 steps of 30 s. A million in
+# stock and the rate limiter off, so every buyer is accepted and every order
+# reaches the queue. The first step where the main queue keeps growing is above
+# what the Worker side can write per second.
+# Compare with e4-step-conc40 (one Worker, 40 concurrent writes) and
+# e4-step-2workers / e4-step-4workers (two / four Workers, 10 each).
+#
+# Expected: no order lost at any rate; falling behind shows as orders written late.
+
+[stock]
+skus = 1
+per_sku = 1000000
+
+[workload]
+buyers = 0
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "step"
+rps_start = 200
+rps_step = 200
+step_s = 30
+steps = 8
+
+[services]
+order-api = { INVENTORY_TIMEOUT = "2s", RATE_LIMIT_MODE = "off" }
+worker = { WORKER_CONCURRENCY = "10" }
+
+[drain]
+timeout_s = 600

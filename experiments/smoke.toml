@@ -8,6 +8,10 @@ name = "smoke"           # results/<name>/...; default: the file name
 repeats = 1              # default 3 (run protocol); --repeats N overrides
 host = "http://localhost:8081"   # Order API
 cooldown_s = 5           # pause between repeats
+# compose = "experiments/compose/<name>.yml"   # local only: a compose file this configuration
+#                        # needs on top of docker-compose.yml (e.g. more Worker containers). Run it
+#                        # through harness/with_compose.sh; started any other way the experiment
+#                        # stops. Cannot be combined with [services]: put the settings in that file.
 
 [stock]
 skus = 1                 # sku-1 .. sku-N; 1 = one hot item, 100 = traffic spread over 100 items

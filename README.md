@@ -95,6 +95,38 @@ shell, the experiment stops before it changes a service setting or starts a run.
 To reconcile again by hand, before the next run resets the state:
 `python harness/reconcile.py results/<name>/<UTC time>/run-1`.
 
+### E4: Worker and Postgres under failure and backlog
+
+These ran on local docker compose. The Worker failures, the compose add-ons and `redis_loss.py`
+are local only: on AWS `[fault]` reaches the data host services, not a Worker replica
+([deploy/aws/README.md](deploy/aws/README.md)). Each config's header says what it asks, why
+these values and what to expect.
+
+```bash
+# one Worker: failures, backlog under a step load, bursts; two first looks (one run each)
+for c in e4-postgres-stop e4-worker-kill e4-worker-stop e4-postgres-stop-db-lock \
+         e4-step-conc10 e4-step-conc40 e4-spike-lua e4-spike-db-lock \
+         e4-probe-rabbitmq-stop e4-probe-redis-kill; do
+  python harness/run_experiment.py experiments/$c.toml
+done
+
+# more Workers: experiments/compose/<name>.yml adds the Worker containers;
+# with_compose.sh starts the stack with it and puts the default stack back afterwards.
+# Run without it, these three stop: they would measure the default stack (one Worker)
+for c in e4-2workers-kill-one e4-step-2workers e4-step-4workers; do
+  harness/with_compose.sh experiments/compose/$c.yml python harness/run_experiment.py experiments/$c.toml
+done
+
+# Redis loses all its data mid-sale and is rebuilt from Postgres (scripts/rebuild_redis.py),
+# after the queue is empty and, for comparison, too early
+harness/with_compose.sh experiments/compose/e4-redis-loss.yml \
+    python harness/redis_loss.py drain-first too-early --repeats 3
+
+# tables and figures from the latest results of each -> results/e4-report/
+pip install -r analysis/requirements.txt
+python analysis/e4_worker.py
+```
+
 ## Ports and credentials (local dev only)
 
 | Component | URL / address | Credentials |
@@ -118,7 +150,7 @@ infra/
   redis/redis.conf        persistence knobs for the Redis-crash experiment
   rabbitmq/               definitions.json = exchanges, queues (main / retry / DLQ)
   postgres/init.sql       schema (tables and reasons: design_docs/postgres-schema.md)
-  prometheus/             scrape config
+  prometheus/             scrape config; prometheus.workers-<n>.yml for the experiments with n Workers
   grafana/provisioning    datasource + dashboard provider
 cmd/<service>/            Go services (order-api, inventory, worker)
 internal/platform/        shared service template (owner A) -- see its README
@@ -129,12 +161,17 @@ internal/orderapi/        Order API (owner A): create.go (POST /orders), get.go 
 internal/worker/          Worker (owner C): message parsing, Postgres + Redis writes, RabbitMQ consumer
 scripts/publish_test.py   pretends to be Inventory: publishes OrderReserved and checks the Worker confirmed it
 scripts/smoke.py          smoke test: one order through the whole path, local or on AWS
+scripts/rebuild_redis.py  rebuilds Inventory's Redis keys from Postgres after Redis lost its data
 deploy/aws/               Terraform for AWS Learner Lab (ALB, ECS Fargate, data host, load generator);
                           experiment.py runs an experiment there
 harness/                  test harness (owner C): run_experiment.py (run protocol), locustfile.py
                           (workload), export_metrics.py (Prometheus -> CSV), expconfig.py (config fields),
-                          aws.py (the same harness against the AWS deployment)
+                          aws.py (the same harness against the AWS deployment),
+                          with_compose.sh (a run with one more compose file), redis_loss.py
+                          (the Redis-loss experiment)
 experiments/*.toml        one file per experiment configuration; smoke.toml documents every field
+experiments/compose/      compose add-ons for the experiments that need more containers (more Workers)
+analysis/                 tables and figures from results/: e2_inventory.py, e4_worker.py
 design_docs/              design docs, by owner: inventory-api / redis-keys (B), order-api / order-api-redis-keys (A)
 ```
 

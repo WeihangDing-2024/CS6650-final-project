@@ -1,0 +1,42 @@
+# Compose add-on for experiments/e4-step-2workers.toml: a second Worker, rate limiter off.
+#   harness/with_compose.sh experiments/compose/e4-step-2workers.yml \
+#       python harness/run_experiment.py experiments/e4-step-2workers.toml
+#
+# Each added Worker is a service of its own, not another replica of `worker`:
+# docker-compose.yml publishes the Worker's port 8083, which only one container
+# can take, and [fault] acts on a whole service, so "kill worker" must mean one
+# Worker. They run the worker service's image with its settings (10 concurrent
+# writes). Prometheus scrapes all of them (infra/prometheus/prometheus.workers-2.yml);
+# the harness's queries sum over them.
+# The Order API settings that would go under [services] are here: with
+# [services] the harness starts those services again without this file.
+
+x-worker: &worker
+  image: cs6650-worker   # what `make up` built for the worker service
+  pull_policy: never
+  environment:
+    AMQP_URL: amqp://guest:guest@rabbitmq:5672/
+    POSTGRES_DSN: postgres://postgres:postgres@postgres:5432/orders
+    REDIS_URL: redis://redis:6379/0
+  restart: on-failure
+  depends_on:
+    rabbitmq: { condition: service_healthy }
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://localhost:8083/healthz"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+
+services:
+  order-api:
+    environment:
+      INVENTORY_TIMEOUT: 2s
+      RATE_LIMIT_MODE: "off"
+  prometheus:
+    volumes:
+      - ./infra/prometheus/prometheus.workers-2.yml:/etc/prometheus/prometheus.yml:ro
+  worker-b:
+    <<: *worker
+    ports: ["8084:8083"]

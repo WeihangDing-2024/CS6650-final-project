@@ -1,0 +1,39 @@
+# E4 backlog (four Workers, 10 concurrent writes each): e4-step-conc10 with three more Worker containers.
+# Run: harness/with_compose.sh experiments/compose/e4-step-4workers.yml \
+#          python harness/run_experiment.py experiments/e4-step-4workers.toml
+# Field reference: experiments/smoke.toml.
+#
+# New buyers per second grow from 200 to 1,600 in 8 steps of 30 s. A million in
+# stock and the rate limiter off, so every buyer is accepted and every order
+# reaches the queue. The first step where the main queue keeps growing is above
+# what the Worker side can write per second.
+# The three added Workers (worker-b, -c, -d) come from the compose file above.
+# All four share this machine and one Postgres.
+# `compose` below names that file: started any other way, the experiment stops
+# instead of measuring the default stack. No [services] here: the harness applies
+# them without the added file, so the Order API settings are in that file instead.
+#
+# Expected: no order lost at any rate; falling behind shows as orders written late.
+
+compose = "experiments/compose/e4-step-4workers.yml"
+
+[stock]
+skus = 1
+per_sku = 1000000
+
+[workload]
+buyers = 0
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "step"
+rps_start = 200
+rps_step = 200
+step_s = 30
+steps = 8
+
+[drain]
+timeout_s = 600

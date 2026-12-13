@@ -1,0 +1,29 @@
+# E4 backlog (burst): 20,000 buyers at once, all accepted. How far behind does the Worker get?
+# Run: python harness/run_experiment.py experiments/e4-spike-lua.toml
+# Field reference: experiments/smoke.toml.
+#
+# 20,000 buyers at t = 0 and 20,000 in stock, rate limiter off: every buyer is
+# accepted, so the orders reach the queue faster than the Worker writes them.
+#
+# Expected: every accepted order is written; the queue is a backlog that empties.
+
+[stock]
+skus = 1
+per_sku = 20000
+
+[workload]
+buyers = 20000
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "spike"
+duration_s = 0
+
+[services]
+order-api = { INVENTORY_TIMEOUT = "2s", RATE_LIMIT_MODE = "off" }
+
+[drain]
+timeout_s = 300

@@ -1,0 +1,38 @@
+# E4 failure (Postgres stopped, stock in Postgres): e4-postgres-stop with Inventory on db-lock.
+# Run: python harness/run_experiment.py experiments/e4-postgres-stop-db-lock.toml
+# Field reference: experiments/smoke.toml.
+#
+# With db-lock the stock lives in Postgres, so the request path needs Postgres
+# and buyers see the outage. The orders still go through the queue and the Worker, so this compares where
+# the stock lives, not having a queue against not having one.
+#
+# Expected: buyers get errors while Postgres is down; reconciliation still holds.
+
+[stock]
+skus = 1
+per_sku = 20000
+
+[workload]
+buyers = 0
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "soak"
+rps = 200
+duration_s = 120
+
+[services]
+order-api = { INVENTORY_TIMEOUT = "2s" }
+inventory = { INVENTORY_STRATEGY = "db-lock" }
+
+[fault]
+service = "postgres"
+action = "stop"
+at_s = 10
+duration_s = 60
+
+[drain]
+timeout_s = 600

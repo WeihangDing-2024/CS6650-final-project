@@ -1,0 +1,39 @@
+# E4 failure (the only Worker killed): is any order lost when the Worker dies mid-sale?
+# Run: python harness/run_experiment.py experiments/e4-worker-kill.toml
+# Field reference: experiments/smoke.toml.
+#
+# The load of e4-postgres-stop: a steady 200 buyers per second for 120 s and
+# 20,000 in stock, so orders keep being accepted during the outage.
+# The Worker gets SIGKILL at 10 s and is started again 60 s later. Messages it had
+# taken but not acknowledged go back to the queue.
+#
+# Expected: no order lost and no buyer gives up (the request path does not need
+# the Worker); the main queue grows while the Worker is down and empties after.
+
+[stock]
+skus = 1
+per_sku = 20000
+
+[workload]
+buyers = 0
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 3.0
+
+[shape]
+kind = "soak"
+rps = 200
+duration_s = 120
+
+[services]
+order-api = { INVENTORY_TIMEOUT = "2s" }
+
+[fault]
+service = "worker"
+action = "kill"
+at_s = 10
+duration_s = 60
+
+[drain]
+timeout_s = 600

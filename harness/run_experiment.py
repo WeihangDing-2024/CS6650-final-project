@@ -77,6 +77,16 @@ import seed  # noqa: E402  (scripts/seed.py)
 MAIN_QUEUE, RETRY_QUEUE, DLQ = seed.QUEUES  # order.reserved, .retry, .dlq
 WORKER_URL = os.getenv("WORKER_URL", "http://localhost:8083")
 INVENTORY_ADDR = os.getenv("INVENTORY_ADDR", "localhost:8082")
+# LOADTEST_DOCKER=1 runs Locust in a container on the stack's docker network
+# instead of on this machine. Every request in flight holds one local port, and
+# a container has its own port range, so the range of this machine no longer
+# limits the load (net.ipv4.ip_local_port_range: 4,096 ports on a WSL laptop,
+# and widening it there cut the WSL session off). The requests also skip the
+# published port. Everything else in this script still runs here. Build once:
+#   docker build -t cs6650-loadgen -f harness/Dockerfile scripts
+LOADGEN_DOCKER = os.getenv("LOADTEST_DOCKER", "") not in ("", "0")
+LOADGEN_IMAGE = os.getenv("LOADTEST_IMAGE", "cs6650-loadgen")
+LOADGEN_PORTS = os.getenv("LOADTEST_PORT_RANGE", "10000 65000")
 # An attempt sent more than LATE_MS after it was due counts as late; when more
 # than LATE_SHARE of the attempts are late, the client, not the system, limited
 # the load and the run says so.
@@ -98,6 +108,37 @@ def compose(args, override=None):
     if override:
         cmd += ["-f", str(ROOT / "docker-compose.yml"), "-f", str(override)]
     subprocess.run(cmd + args, cwd=ROOT, check=True)
+
+
+def stop_unless_started_with(addon, config_path):
+    """A configuration with `compose` measures a stack that has one more compose
+    file on top of docker-compose.yml. The harness does not start it; it checks.
+    Stops unless (1) that file is in COMPOSE_FILE, so every docker compose
+    command here sees it, and (2) every service runs as the files describe
+    (docker compose's config hash, which it also stores on each container)."""
+    how = f"Run it as:\n  harness/with_compose.sh {addon} python harness/run_experiment.py {config_path}"
+    if aws.ENABLED:
+        sys.exit(f"compose = {addon!r} applies to local docker compose only")
+    files = os.getenv("COMPOSE_FILE", "").split(os.getenv("COMPOSE_PATH_SEPARATOR") or os.pathsep)
+    if (ROOT / addon).resolve() not in [(ROOT / f).resolve() for f in files if f]:
+        sys.exit(f"this configuration needs the stack started with {addon}, and COMPOSE_FILE does not have it: "
+                 f"the default stack would run instead and be stored under this name. {how}")
+
+    def docker(*args):
+        p = subprocess.run(["docker", *args], cwd=ROOT, capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.exit(f"could not check the running stack against {addon} (docker {' '.join(args[:3])}): "
+                     f"{p.stderr.strip()}")
+        return p.stdout
+
+    want = dict(line.split() for line in docker("compose", "config", "--hash", "*").splitlines() if line.strip())
+    ids = docker("compose", "ps", "-q").split()
+    labels = '{{index .Config.Labels "com.docker.compose.service"}} {{index .Config.Labels "com.docker.compose.config-hash"}}'
+    have = dict(line.split() for line in docker("inspect", "--format", labels, *ids).splitlines()) if ids else {}
+    off = sorted(svc for svc, h in want.items() if have.get(svc) != h)
+    if off:
+        sys.exit(f"the running stack is not the one {addon} describes (not running, or running with other "
+                 f"settings: {', '.join(off)}). {how}")
 
 
 def write_override(services, path):
@@ -246,18 +287,53 @@ class Fault(threading.Thread):
 
 # ---- one run -----------------------------------------------------------------
 
+def loadgen_target(cfg):
+    """LOADTEST_DOCKER: the Order API as a container on the stack's network
+    reaches it, as (network, URL). The URL holds the container's address, not
+    the service name, so Locust looks up no name per connection (see
+    run_locust). Read before every run: applying [services] starts the Order
+    API again and its address can change. The port is the one in `host`:
+    docker-compose.yml publishes 8081 as 8081."""
+    def out(cmd):
+        return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30, check=True).stdout
+    container = out(["docker", "compose", "ps", "-q", "order-api"]).split()[0]
+    networks = json.loads(out(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", container]))
+    network, info = next(iter(networks.items()))
+    return network, f"http://{info['IPAddress']}:{urllib.parse.urlsplit(cfg['host']).port or 80}"
+
+
+def loadgen_info():
+    """Where Locust runs, for meta.json and the log. In LOADTEST_DOCKER mode this
+    also checks the image: a missing one should stop the experiment before the
+    first reset, not in the middle of run 1."""
+    if not LOADGEN_DOCKER:
+        return {"where": "this machine"}
+    p = subprocess.run(["docker", "run", "--rm", "--sysctl", f"net.ipv4.ip_local_port_range={LOADGEN_PORTS}",
+                        LOADGEN_IMAGE, "python", "-c",
+                        "import importlib.metadata as m; print(m.version('locust'));"
+                        "print(*open('/proc/sys/net/ipv4/ip_local_port_range').read().split())"],
+                       capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        sys.exit(f"LOADTEST_DOCKER is set, but the image {LOADGEN_IMAGE} does not run:\n{p.stderr.strip()}\n"
+                 f"Build it with: docker build -t {LOADGEN_IMAGE} -f harness/Dockerfile scripts")
+    version, ports = p.stdout.strip().splitlines()
+    return {"where": "container", "image": LOADGEN_IMAGE, "locust": version, "local_ports": ports.split()}
+
+
 def run_locust(cfg, cfg_path, run_dir, tag):
     # When the shape ends, buyers in the middle of a purchase finish it (all
     # attempts) instead of being cut off: a request cut off in flight can still
     # create an order on the server that the client never logged.
     w = cfg["workload"]
     stop_timeout = math.ceil(w["max_attempts"] * (w["timeout_s"] + w["backoff_s"])) + 1
-    cmd = [sys.executable, "-m", "locust", "-f", str(ROOT / "harness" / "locustfile.py"),
-           "--headless", "--only-summary", "--host", cfg["host"], "--stop-timeout", str(stop_timeout),
-           "--csv", str(run_dir / "locust"), "--exit-code-on-error", "0"]
+    network, host = loadgen_target(cfg) if LOADGEN_DOCKER else (None, cfg["host"])
+    locust = ["-m", "locust", "-f", str(ROOT / "harness" / "locustfile.py"),
+              "--headless", "--only-summary", "--host", host, "--stop-timeout", str(stop_timeout),
+              "--csv", str(run_dir / "locust"), "--exit-code-on-error", "0"]
     if cfg["workload"]["processes"] > 1:
-        cmd += ["--processes", str(cfg["workload"]["processes"])]
-    env = {**os.environ, "LOADTEST_CONFIG": str(cfg_path), "LOADTEST_OUT": str(run_dir), "LOADTEST_RUN_TAG": tag}
+        locust += ["--processes", str(cfg["workload"]["processes"])]
+    run_env = {"LOADTEST_CONFIG": str(cfg_path), "LOADTEST_OUT": str(run_dir), "LOADTEST_RUN_TAG": tag}
+    env = {**os.environ, **run_env}
     # Every new connection looks up the host name. gevent's default lookup goes
     # through a small thread pool whose answers wait behind everything else when
     # the client is busy: measured locally, the first 1,000 requests of a spike
@@ -267,6 +343,17 @@ def run_locust(cfg, cfg_path, run_dir, tag):
     # waits, the whole process waits: a slow resolver stalls the client, which
     # the dns_drops column catches on AWS.
     env.setdefault("GEVENT_RESOLVER", "block")
+    cmd = [sys.executable] + locust
+    if LOADGEN_DOCKER:
+        # The repo is mounted at the same path, so the config and the run
+        # directory are the same files inside; --user keeps the output ours.
+        cmd = ["docker", "run", "--rm", "--init", "--name", f"cs6650-loadgen-{tag}", "--network", network,
+               "--sysctl", f"net.ipv4.ip_local_port_range={LOADGEN_PORTS}",
+               "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{ROOT}:{ROOT}", "-w", str(ROOT),
+               "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"GEVENT_RESOLVER={env['GEVENT_RESOLVER']}"]
+        for k, v in run_env.items():
+            cmd += ["-e", f"{k}={v}"]
+        cmd += [LOADGEN_IMAGE, "python"] + locust
     with open(run_dir / "locust.log", "w") as out:
         p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
@@ -556,7 +643,7 @@ def _tidy(x):
     return int(x) if float(x).is_integer() else x
 
 
-def meta(cfg):
+def meta(cfg, loadgen):
     def out(cmd):
         try:
             return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30).stdout.strip()
@@ -577,6 +664,7 @@ def meta(cfg):
         "python": platform.python_version(),
         # not `import locust`: that would gevent-patch this process, threads included
         "locust": importlib.metadata.version("locust"),
+        "loadgen": loadgen,  # where Locust ran; in a container its own Locust version is here
         "host_os": platform.platform(),
         **deployment,
         "config": cfg,
@@ -599,6 +687,8 @@ def main():
         cfg["host"] = args.host.rstrip("/")
     if cfg["replicas"] and not aws.ENABLED:
         sys.exit("[replicas] applies on AWS only (deploy/aws/experiment.py); locally each service runs once")
+    if cfg["compose"]:
+        stop_unless_started_with(cfg["compose"], args.config)
     strategy = configured_strategy(cfg)
     out_dir = ROOT / "results" / cfg["name"] / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir.mkdir(parents=True)
@@ -608,6 +698,10 @@ def main():
 
     refresher = aws.TargetRefresher(log) if aws.ENABLED else None
     preflight(cfg, refresher)
+    loadgen = loadgen_info()
+    if LOADGEN_DOCKER:
+        log(f"load generator: Locust {loadgen['locust']} in a container ({loadgen['image']}), "
+            f"local ports {'-'.join(loadgen['local_ports'])}")
     override = None
     if cfg["services"] and not aws.ENABLED:  # on AWS, Terraform applied them (preflight checked)
         if "INVENTORY_STRATEGY" not in cfg["services"].get("inventory", {}):
@@ -619,7 +713,7 @@ def main():
         write_override(cfg["services"], override)
         log(f"service settings for this experiment: {cfg['services']}")
         compose(["up", "-d", "--wait"], override)
-    (out_dir / "meta.json").write_text(json.dumps(meta(cfg), indent=2) + "\n")
+    (out_dir / "meta.json").write_text(json.dumps(meta(cfg, loadgen), indent=2) + "\n")
 
     rows, not_ok = [], []
     if refresher:

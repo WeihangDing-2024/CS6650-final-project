@@ -1,0 +1,10 @@
+# Compose add-on for harness/redis_loss.py: rate limiter off, because its client
+# sends as fast as it can.
+#   harness/with_compose.sh experiments/compose/e4-redis-loss.yml \
+#       python harness/redis_loss.py drain-first --repeats 3
+
+services:
+  order-api:
+    environment:
+      INVENTORY_TIMEOUT: 2s
+      RATE_LIMIT_MODE: "off"
