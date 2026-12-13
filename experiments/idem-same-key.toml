@@ -1,0 +1,43 @@
+# Retry and idempotency (Liftoff: client retry; does the Idempotency-Key stop duplicate orders?)
+# Run locally with the proxy in front of the Order API:
+#   python scripts/slow_response_proxy.py --listen 8090 --target localhost:8081 --delay-s 1.5 --fraction 0.3
+#   python harness/run_experiment.py experiments/idem-same-key.toml
+# Field reference: experiments/smoke.toml.
+#
+# The proxy holds back 30% of the Order API's answers for 1.5 s; the client
+# times out after 0.5 s. So the order is made but the client does not hear
+# about it, the case a retry is meant for. 3,000 buyers, 100 a second, one unit
+# each, stock never runs out, rate limiter off. Same workload in idem-none,
+# idem-same-key and idem-new-key; only the retry policy differs.
+#   none      give up after the first timeout
+#   same_key  retry with the same Idempotency-Key (what clients should do)
+#   new_key   retry with a fresh key each time (as if there were no idempotency)
+# Reconciliation compares orders in Postgres with the order_ids clients got.
+#
+# This config: retry = "same_key".
+
+host = "http://localhost:8090"   # slow_response_proxy.py, in front of the Order API (8081)
+repeats = 3
+
+[stock]
+skus = 1
+per_sku = 1000000
+
+[workload]
+buyers = 3000
+retry = "same_key"
+max_attempts = 5
+backoff_s = 0.2
+timeout_s = 0.5
+max_in_flight = 1000
+processes = 1
+
+[shape]
+kind = "spike"
+duration_s = 30
+
+[services]
+order-api = { RATE_LIMIT_MODE = "off" }
+
+[drain]
+timeout_s = 120

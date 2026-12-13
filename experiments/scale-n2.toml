@@ -1,0 +1,45 @@
+# Horizontal scaling on AWS: how far does throughput go as replicas are added,
+# and where is the bottleneck? Run: python deploy/aws/experiment.py experiments/scale-*.toml
+# Field reference: experiments/smoke.toml.
+#
+# Step load with no limit (RATE_LIMIT_MODE = off), no client retries, stock
+# never runs out: 400 buyers/s, +400 every 20 s, up to 3600/s. Every Fargate
+# task has 0.5 vCPU; Redis, RabbitMQ and Postgres share one t3.large data host.
+#   scale-n1 / n2 / n4   Order API, Inventory and Worker all at N replicas
+#   scale-orderapi-n4    only the Order API at 4, Inventory and Worker at 1:
+#                        is the front tier the bottleneck, or what is behind it?
+# Read: accepted/s per step until latency or errors jump (the knee), CPU per
+# service (service_cpu_cores) and of the data host containers (cAdvisor).
+#
+# This config: Order API, Inventory and Worker at 2 replicas each.
+
+repeats = 3
+
+[stock]
+skus = 1
+per_sku = 100000000
+
+[workload]
+buyers = 0
+retry = "none"
+timeout_s = 2.0
+max_in_flight = 1500
+processes = 2
+
+[shape]
+kind = "step"
+rps_start = 400
+rps_step = 400
+step_s = 20
+steps = 9
+
+[services]
+order-api = { RATE_LIMIT_MODE = "off" }
+
+[replicas]
+order-api = 2
+inventory = 2
+worker = 2
+
+[drain]
+timeout_s = 300

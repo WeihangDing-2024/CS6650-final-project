@@ -286,7 +286,15 @@ def wait_for_drain(timeout_s):
     start = time.time()
     first_zero, zeros, last_print = None, 0, 0
     while time.time() - start < timeout_s:
-        main, retry = queue_depth(MAIN_QUEUE), queue_depth(RETRY_QUEUE)
+        try:
+            main, retry, dlq = queue_depth(MAIN_QUEUE), queue_depth(RETRY_QUEUE), queue_depth(DLQ)
+        except (OSError, urllib.error.URLError) as e:
+            # Right after an overload the management API can be slower than
+            # the request timeout; skip this reading instead of ending the run.
+            log(f"draining: queue depth not readable ({e}), trying again")
+            first_zero, zeros = None, 0
+            time.sleep(2)
+            continue
         if main + retry == 0:
             first_zero = first_zero or time.time()
             zeros += 1
@@ -295,7 +303,7 @@ def wait_for_drain(timeout_s):
         else:
             first_zero, zeros = None, 0
             if time.time() - last_print >= 10:
-                log(f"draining: main={main} retry={retry} dlq={queue_depth(DLQ)} ({time.time() - start:.0f} s)")
+                log(f"draining: main={main} retry={retry} dlq={dlq} ({time.time() - start:.0f} s)")
                 last_print = time.time()
         time.sleep(2)
     return None
