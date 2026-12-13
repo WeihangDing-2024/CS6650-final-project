@@ -21,6 +21,7 @@ Output in results/e4-report/ (git-ignored, like all results):
                              latency, orders accepted and written per second, the main queue
   e4-ramp-one-worker.png     e4-step-conc10 next to e4-step-conc40
   e4-ramp-more-workers.png   e4-step-2workers next to e4-step-4workers
+  e4-overview.png            the figure of the report: e4-postgres-stop next to e4-step-conc10
   e4-runs.csv                every run of every experiment (the table view)
   e4-failures.md, e4-backlog.md, e4-bursts.md
                              one row per experiment: lowest to highest over its runs
@@ -59,7 +60,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.ticker import FuncFormatter  # noqa: E402
+from matplotlib.ticker import FuncFormatter, MaxNLocator  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "results"
@@ -87,6 +88,7 @@ RAMP_FIGURES = {
     "e4-ramp-more-workers.png": ("Two and four Workers, 10 concurrent writes each",
                                  {"e4-step-2workers": "2 Workers", "e4-step-4workers": "4 Workers"}),
 }
+OVERVIEW = ("e4-postgres-stop", "e4-step-conc10")  # e4-overview.png: a failure next to a backlog
 BACKLOG = 1000  # messages in the main queue that count as a backlog
 
 BIN = 5  # seconds per bucket for client numbers (= the Prometheus scrape interval)
@@ -422,6 +424,44 @@ def fig_ramp(dirs, labels, title, run, path):
     plt.close(fig)
 
 
+def fig_overview(columns, run, path):
+    """The figure of the report, half a page: the two ways an accepted order
+    ends up waiting, side by side. columns: [(result dir, what it is)]. Per
+    column: orders accepted and written per second, and the main queue."""
+    runs = [(load_run(d, run), what) for d, what in columns]
+    fig, axes = plt.subplots(2, len(runs), figsize=(6.5, 3.3), sharex="col", squeeze=False)
+    left = 0.07
+    fig.subplots_adjust(left=left, right=0.985, top=0.73, bottom=0.21, hspace=0.55, wspace=0.17)
+    for j, (r, what) in enumerate(runs):
+        top, bottom = axes[0][j], axes[1][j]
+        line(top, r["accepted"], CLIENT, "accepted by the Order API")
+        line(top, r["written"], WORKER, "written to Postgres by the Worker")
+        style(top, "Orders per second")
+        line(bottom, r["main"], QUEUE)
+        style(bottom, "Messages in the main queue")
+        label_peak(bottom, r["main"], QUEUE)
+        bottom.set_ylim(top=bottom.get_ylim()[1] * 1.15)  # the label clear of the panel title
+        bottom.set_xlabel("Seconds since the run started", fontsize=8, color=INK2)
+        bottom.set_xlim(left=0)
+        for ax in (top, bottom):
+            ax.yaxis.set_major_locator(MaxNLocator(4))
+        mark_fault((top, bottom), r["info"])
+        shape = load_shape(r["cfg"])
+        for text, up, look in ((what, 33, {"fontsize": 9, "color": INK, "fontweight": "bold"}),
+                               (shape, 20, {"fontsize": 8, "color": INK2})):  # above the panel title
+            top.annotate(text[0].upper() + text[1:], (0, 1), xycoords="axes fraction", xytext=(0, up),
+                         textcoords="offset points", ha="left", va="bottom", **look)
+    handles, names = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, names, loc="upper left", bbox_to_anchor=(left - 0.012, 1.0), ncol=2, frameon=False, fontsize=8,
+               labelcolor=INK2, handlelength=1.4, columnspacing=1.2, borderaxespad=0.2)
+    fig.text(left, 0.012, f"Run {run} of each. Queue depth and the Worker's rate: Prometheus, every 5 s "
+             "(the rate covers the last 15 s).\n"
+             "Where the Worker's line stops, Prometheus had no reading. Client numbers are per 5 s bucket.",
+             ha="left", va="bottom", fontsize=6.5, color=INK2, linespacing=1.4)
+    fig.savefig(path, dpi=200, facecolor="white")
+    plt.close(fig)
+
+
 # ---- main --------------------------------------------------------------------
 
 def main():
@@ -488,6 +528,12 @@ def main():
     for file, (title, labels) in RAMP_FIGURES.items():
         if all(name in sources for name in labels):
             fig_ramp([sources[name] for name in labels], list(labels.values()), title, args.figure_run, OUT / file)
+
+    if all(name in sources for name in OVERVIEW):
+        workers, each = RAMPS[OVERVIEW[1]]
+        fig_overview([(sources[OVERVIEW[0]], FAILURES[OVERVIEW[0]]),
+                      (sources[OVERVIEW[1]], f"{workers} Worker{'s' if workers > 1 else ''}, {each} concurrent writes")],
+                     args.figure_run, OUT / "e4-overview.png")
 
     print(f"wrote {OUT.relative_to(ROOT)}/")
     for file in tables:
