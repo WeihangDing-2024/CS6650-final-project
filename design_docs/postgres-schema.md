@@ -2,7 +2,7 @@
 
 The DDL is in [infra/postgres/init.sql](../infra/postgres/init.sql). It runs on the first `make up`; after changing `init.sql`, run `make reset` to rebuild with the new schema.
 
-In this system Postgres is **the ledger of confirmed orders**. It takes no part in deducting stock during the sale peak. Stock, who has bought, and order status all live in Redis; see [redis-keys.md](redis-keys.md).
+In this system Postgres is **the ledger of confirmed orders**. With the default `lua` strategy it takes no part in deducting stock during the sale peak: stock, who has bought, and order status all live in Redis; see [redis-keys.md](redis-keys.md). Only the database strategies of report E3 (`db-lock`, `db-optimistic`) deduct stock in the `inventory` table.
 
 ## Tables
 

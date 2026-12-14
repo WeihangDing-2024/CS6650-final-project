@@ -4,15 +4,7 @@ The only service clients call directly. It calls Inventory: [inventory-api.md](i
 Redis keys: B's in [redis-keys.md](redis-keys.md), A's own in [order-api-redis-keys.md](order-api-redis-keys.md).
 Machine-readable version: [order-api.openapi.yaml](order-api.openapi.yaml). Code: `internal/orderapi`.
 
-## Status
-
-| Part | State |
-|---|---|
-| `POST /orders` → `POST /reservations`, `GET /orders/{order_id}`, `/healthz`, `/metrics` (RED) | Implemented (week 1) |
-| Idempotency (`Idempotency-Key`, 422, retry rules), rate limiting (429, `RATE_LIMIT_MODE` local / redis / off), `orders_total` | Implemented (week of 11/16) |
-| In-flight lock per Idempotency-Key (409 `REQUEST_IN_PROGRESS`) | Implemented (week of 11/16) |
-
-Every request goes through four steps, in order (the "Order API" lane of the Lucidchart):
+Every request goes through four steps, in order:
 
 1. **Validate** → 400
 2. **Rate limit** → 429 + `Retry-After`
@@ -82,7 +74,7 @@ same key also carries the header `Idempotent-Replayed: true`.
 order_id, and the Lua script answers "already reserved" for an order_id it has already
 deducted instead of deducting again — so a retry never buys twice.
 
-## A key that was seen before (the TBD after "check status in redis" in the Lucidchart)
+## A key that was seen before
 
 | What we know | Response | Calls Inventory? |
 |---|---|---|
@@ -110,7 +102,7 @@ Why a replay of a `confirmed` order still answers 202 and not 200: strictly, 200
 row is in Postgres. Every success is 202 so clients handle one success code; the `status` field in
 the body says whether the order is `reserved` or `confirmed`.
 
-## When Inventory times out (the Lucidchart's "if it's timed out not fail…")
+## When Inventory times out
 
 A timeout means we don't know whether Inventory finished. The Order API reads `HGET order:{order_id} status` first:
 
@@ -123,7 +115,7 @@ A timeout means we don't know whether Inventory finished. The Order API reads `H
 |---|---|
 | 201 / 200 | 202, with Inventory's `status` |
 | 409 `SOLD_OUT` / `LIMIT_EXCEEDED`, 404 `SKU_NOT_FOUND` | The same, and it is remembered on the idempotency record so retries are answered directly |
-| 503 (`MQ_UNAVAILABLE` / `MQ_TIMEOUT` / `REDIS_UNAVAILABLE`) | 503 `INVENTORY_UNAVAILABLE` |
+| 503 (`MQ_UNAVAILABLE` / `MQ_TIMEOUT` / `REDIS_UNAVAILABLE`, and `DB_UNAVAILABLE` / `TOO_MANY_CONFLICTS` under the database strategies) | 503 `INVENTORY_UNAVAILABLE` |
 | 400 | 500 `INTERNAL_ERROR` |
 | Timeout / connection refused / unreadable body | See the previous section |
 
@@ -144,7 +136,7 @@ A timeout means we don't know whether Inventory finished. The Order API reads `H
 and the RED metrics can't see it. Values: `reserved`, `replayed`, `sold_out`, `limit_exceeded`,
 `sku_not_found`, `key_reused`, `in_progress`, `invalid`, `rate_limited`, `redis_unavailable`,
 `inventory_unavailable`, `inventory_mq_unavailable`, `inventory_mq_timeout`,
-`inventory_redis_unavailable`, `error`.
+`inventory_redis_unavailable`, `inventory_db_unavailable`, `inventory_too_many_conflicts`, `error`.
 
 ## Configuration (environment variables)
 
@@ -182,15 +174,16 @@ the share turned away (`rate_limited`, `in_progress`, `redis_unavailable`), and 
 
 - **Idempotency lives in Redis, not Postgres.** It is checked on every request at peak;
   putting it in Postgres sends the spike straight to the component we are protecting.
-  The `idempotency_keys` table in `init.sql` is not used by this design.
+  The old `idempotency_keys` table was dropped from `init.sql` (P1).
 - **The Order API does not retry Inventory itself.** Under overload a server-side retry doubles
   the load on the component that is already slow (retry storm). It answers 503 + `Retry-After`
   instead and the client retries with the same key — safe, and spread out over time.
 - **The Order API generates the order_id** (UUIDv7, time-ordered, friendly to the Postgres
   primary-key index) and binds it to the idempotency key, so every retry of one purchase
   carries the same order_id end to end.
-- **The 1-per-user limit also blocks duplicates.** For the client-retry/idempotency experiment
-  this hides the effect of the key; loosen the limit there so duplicates become visible.
+- **The 1-per-user limit also blocks duplicates.** In the retry experiment (report E2) the limit,
+  not the key, stopped duplicate orders; the key decided whether a retrying buyer got their
+  order id or a misleading `LIMIT_EXCEEDED`.
 - **Redis is warmed up at startup** (PING + `SCRIPT LOAD`). Measured locally: the first request
   after a cold start took 357 ms (new connection plus the extra round trip of a first Lua load)
   and hit the 200 ms timeout with a 503.

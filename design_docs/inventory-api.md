@@ -45,8 +45,6 @@ How the caller should handle it:
 - **Known risk**: when two requests for the same order_id reach Inventory at the same time, one may re-publish successfully while the other fails to publish and rolls back, leaving a message in the queue but the stock given back. The Order API's in-flight lock (`inflight:`) blocks most of these cases; for the case where the Order API times out first and frees the lock, see #19.
 - One case has no safety net: Inventory crashes after deducting stock and the Order API does not retry. `order:{order_id}` then stays `reserved` forever. Such orders are left to the reconciliation script (owner: C).
 
-The `error_code` values are shared by the whole team and need to be confirmed with A and C.
-
 ## Deduction strategies (for experiments)
 
 The environment variable `INVENTORY_STRATEGY` selects how stock is deducted; switching only changes the environment variable, not the code:
@@ -81,5 +79,5 @@ The environment variable `INVENTORY_STRATEGY` selects how stock is deducted; swi
 - A wrong value (e.g. `LUA`) makes the service fail at startup, so it never silently runs a different experiment.
 - `NAIVE_DELAY` (only for `naive`, default `0s`): pauses between "check stock" and "deduct stock" to widen the race window on purpose. Without it the window is just two Redis round trips (under 1 ms locally), so requests must arrive almost simultaneously to oversell; after the Order API's rate limiting spreads them out, it is even harder to reproduce. If an experiment sets this value, the report must say so.
 - Usage: `INVENTORY_STRATEGY=naive NAIVE_DELAY=5ms docker compose up -d inventory`, or `INVENTORY_STRATEGY=db-lock docker compose up -d inventory`. The `config` line in the startup log prints the current strategy.
-- Reconciliation: both strategies write `buyers:{sku_id}` and `order:{order_id}`, so both can be checked with "remaining stock + sold = initial stock". When naive oversells, remaining stock is negative and the number sold exceeds the initial stock.
+- Reconciliation: every strategy writes `buyers:{sku_id}` and `order:{order_id}`, so both can be checked with "remaining stock + sold = initial stock". When naive oversells, remaining stock is negative and the number sold exceeds the initial stock.
 - Read remaining stock with `remaining_stock(skus, strategy)` in `scripts/seed.py` (command line: `python scripts/seed.py --show-stock --strategy lua`). It reads from the right place for the strategy, so callers need not know the Redis key or table name. Read it after the MQ has drained, or it will not match the order count.
