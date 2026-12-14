@@ -13,7 +13,7 @@ Format:
 - Consequences: (optional) which code / docs / experiments this constrains
 ```
 
-Contents: [Global](#global) · [Redis](#redis) · [Order API](#order-api) · [Inventory](#inventory) · [MQ](#mq) · [Postgres](#postgres) · [Worker](#worker)
+Contents: [Global](#global) · [Redis](#redis) · [Order API](#order-api) · [Inventory](#inventory) · [MQ](#mq) · [Postgres](#postgres)
 
 ---
 
@@ -223,9 +223,3 @@ The schema is in [postgres-schema.md](postgres-schema.md).
   - The `inventory` table is not reused: its `stock` is decremented in B's experiments, so it cannot serve as the source of truth.
   - No "stock ledger" table: there is no restocking for now. Schema changes are cheap (just `make reset`), so upgrade if restocking is ever needed.
 - Consequences: To support restocking, switch to recording increments and decrements as ledger entries, and use `INCRBY` instead of `SET` on the Redis side.
-
----
-
-## Worker
-
-(None yet)
