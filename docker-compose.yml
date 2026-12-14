@@ -122,6 +122,9 @@ services:
       AMQP_URL: amqp://guest:guest@rabbitmq:5672/   # same variable name as the worker
       INVENTORY_STRATEGY: ${INVENTORY_STRATEGY:-lua}   # lua / naive / db-lock / db-optimistic (design_docs/inventory-api.md)
       NAIVE_DELAY: ${NAIVE_DELAY:-0s}                  # naive only: widens the race window, e.g. 5ms
+      MQ_CONFIRM_TIMEOUT: ${MQ_CONFIRM_TIMEOUT:-1s}    # wait for RabbitMQ's confirm; keep below the Order API's INVENTORY_TIMEOUT
+      POSTGRES_MAX_CONNS: ${POSTGRES_MAX_CONNS:-20}    # db strategies only: connection pool size
+      OPTIMISTIC_MAX_RETRIES: ${OPTIMISTIC_MAX_RETRIES:-10}   # db-optimistic only: retries after a lost version race
       POSTGRES_DSN: postgres://postgres:postgres@postgres:5432/orders   # db strategies only; same variable as the worker
     depends_on:
       redis: { condition: service_healthy }
