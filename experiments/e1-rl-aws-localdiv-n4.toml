@@ -1,5 +1,5 @@
 # Rate limit accuracy across Order API replicas on AWS (issue: multi-instance rate limiting).
-# Run on AWS: python deploy/aws/experiment.py experiments/rl-aws-*.toml
+# Run on AWS: python deploy/aws/experiment.py experiments/e1-rl-aws-*.toml
 # Field reference: experiments/smoke.toml.
 #
 # Target: the whole cluster accepts L = 400 orders/s. Offered load is a steady
@@ -8,11 +8,11 @@
 #   localdiv  RATE_LIMIT_RPS = L / N: right only if the ALB splits evenly
 #   redis     one shared counter (INCR ratelimit:<second>), RATE_LIMIT_RPS = L
 # BURST = the per-replica RPS, so the starting burst stays small; analysis skips
-# the first 5 s. Same workload in every rl-aws-* config, only mode, RPS and the
+# the first 5 s. Same workload in every e1-rl-aws-* config, only mode, RPS and the
 # order-api replica count differ. Inventory 1, Worker 1 (defaults): 400 orders/s
 # is far below what they handle, so the limiter is what decides.
 #
-# This config: local, 4 replicas, RATE_LIMIT_RPS = 400 (expect about 1200/s).
+# This config: localdiv, 4 replicas, RATE_LIMIT_RPS = 100 (expect about 400/s if the split is even).
 
 repeats = 3
 
@@ -33,7 +33,7 @@ rps = 1200
 duration_s = 60
 
 [services]
-order-api = { RATE_LIMIT_MODE = "local", RATE_LIMIT_RPS = "400", RATE_LIMIT_BURST = "400" }
+order-api = { RATE_LIMIT_MODE = "local", RATE_LIMIT_RPS = "100", RATE_LIMIT_BURST = "100" }
 
 [replicas]
 order-api = 4

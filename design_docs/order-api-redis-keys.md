@@ -2,8 +2,8 @@
 
 [redis-keys.md](redis-keys.md) says "the rate-limit and idempotency keys are defined by A" —
 this is that document. `stock:`, `buyers:` and `order:` are defined in redis-keys.md and not
-repeated here. In the Order API all key names come from `internal/orderapi/store.go` (`IdemKey`, `RateKey`,
-`OrderKey`); the rest of its code never builds them by hand.
+repeated here. In the Order API all key names come from `internal/orderapi/store.go` (`IdemKey`, `InflightKey`,
+`RateKey`, `OrderKey`, wrapping `internal/rediskeys`); the rest of its code never builds them by hand.
 
 ## Keys
 

@@ -106,18 +106,18 @@ make e2e SECTIONS="basic rollback"     # some of: basic oversell samekey ratelim
 ## Experiments
 
 The numbering follows the [experiments report](submission/experiments-report.pdf). Config files
-were named before the report was numbered, so the file prefixes differ: report E3 uses the `e2-*`
-configs and `analysis/e2_inventory.py`.
+and analysis scripts carry a file prefix (`e1-` … `e5-`), which matches the report except for two:
+report E2 uses the `e3-` files and report E3 the `e2-` files, named before the report was ordered.
 
 | Report | Question / trade-off | Configs (`experiments/`) | Where | Tables and figures |
 |--------|----------------------|--------------------------|-------|--------------------|
-| E1 Rate limit across replicas | per-instance token bucket (free, but N instances admit N × L) vs shared Redis counter (holds L, one Redis call per request) | `rl-aws-{local,localdiv,redis}-n{1,2,4}.toml` (8 configs) | AWS | `summary.csv` / `metrics.csv` of each run |
-| E2 Retries and idempotency | retry with the same `Idempotency-Key`, a new key, or no retry, when 30% of replies are lost | `idem-none.toml`, `idem-same-key.toml`, `idem-new-key.toml` | local + [scripts/slow_response_proxy.py](scripts/slow_response_proxy.py) | `summary.csv` of each run |
+| E1 Rate limit across replicas | per-instance token bucket (free, but N instances admit N × L) vs shared Redis counter (holds L, one Redis call per request) | `e1-rl-aws-{local,localdiv,redis}-n{1,2,4}.toml` (8 configs) | AWS | [analysis/e1_ratelimit.py](analysis/e1_ratelimit.py) |
+| E2 Retries and idempotency | retry with the same `Idempotency-Key`, a new key, or no retry, when 30% of replies are lost | `e3-idem-none.toml`, `e3-idem-same-key.toml`, `e3-idem-new-key.toml` | local + [scripts/slow_response_proxy.py](scripts/slow_response_proxy.py) | [analysis/e3_idempotency.py](analysis/e3_idempotency.py) |
 | E3 Inventory strategy | Redis Lua vs Postgres row lock vs optimistic lock (naive GET-then-DECR as the unsafe control): speed under contention vs one source of truth | `e2-pilot2-*.toml` (one hot sku), `e2-spread-*.toml` (100 skus), `e2-spike-*.toml` (sell-out) | AWS | [analysis/e2_inventory.py](analysis/e2_inventory.py) |
 | E4 Failure and backlog | accept an order before it is in Postgres: survives outages and bursts, at the cost of late writes and an ordered recovery | `e4-*.toml`, `experiments/compose/e4-*.yml`, [harness/redis_loss.py](harness/redis_loss.py) | local | [analysis/e4_worker.py](analysis/e4_worker.py) |
-| E5 Horizontal scaling | where the bottleneck moves as replicas are added | `scale-n{1,2,4}.toml`, `scale-orderapi-n4.toml` | AWS | `summary.csv` / `metrics.csv` of each run |
+| E5 Horizontal scaling | where the bottleneck moves as replicas are added | `e5-scale-n{1,2,4}.toml`, `e5-scale-orderapi-n4.toml` | AWS | [analysis/e5_scaling.py](analysis/e5_scaling.py) |
 
-Earlier runs, not in the report: `e1-spike*.toml` (first local correctness spike),
+Earlier runs, not in the report: `e1-spike*.toml` (first local correctness spike, not part of report E1),
 `ratelimit-{off,local,redis}.toml` (local overload with one Order API), `e2-pilot-{lua,db-lock}.toml`
 (first Inventory pilot, 0.5 vCPU tasks: it measured the task size, not Redis, so pilot 2 doubled the CPU).
 
@@ -131,18 +131,21 @@ pip install -r scripts/requirements.txt -r analysis/requirements.txt
 
 # E1, E3, E5 run on AWS (deployment up: deploy/aws/README.md). experiment.py applies each
 # config's services and replica counts with Terraform, then runs it from the load generator.
-python deploy/aws/experiment.py experiments/rl-aws-*.toml                       # E1
+python deploy/aws/experiment.py experiments/e1-rl-aws-*.toml                    # E1
+python analysis/e1_ratelimit.py                                                  #    -> results/e1-report/
 python deploy/aws/experiment.py experiments/e2-pilot2-*.toml \
     experiments/e2-spread-*.toml experiments/e2-spike-*.toml                     # E3, with task_cpu = 1024
 python analysis/e2_inventory.py                                                  #    -> results/e2-report/
-python deploy/aws/experiment.py experiments/scale-*.toml                         # E5
+python deploy/aws/experiment.py experiments/e5-scale-*.toml                      # E5
+python analysis/e5_scaling.py                                                    #    -> results/e5-report/
 
 # E2 runs locally, with a proxy in front of the Order API that holds back 30% of the answers
 make up
 python scripts/slow_response_proxy.py --listen 8090 --target localhost:8081 --delay-s 1.5 --fraction 0.3 &
-for c in idem-none idem-same-key idem-new-key; do
+for c in e3-idem-none e3-idem-same-key e3-idem-new-key; do
   python harness/run_experiment.py experiments/$c.toml
 done
+python analysis/e3_idempotency.py                                                #    -> results/e3-report/
 ```
 
 E3 ran with 1 vCPU per Fargate task: set `task_cpu = 1024` (and a matching `task_memory`) in
@@ -289,7 +292,9 @@ harness/                  experiment harness (C): run_experiment.py (run protoco
                           file), redis_loss.py (the Redis-loss experiment)
 experiments/*.toml        one file per experiment configuration; smoke.toml documents every field
 experiments/compose/      compose add-ons for the experiments that need more containers (more Workers)
-analysis/                 tables and figures from results/: e2_inventory.py (report E3), e4_worker.py (E4)
+analysis/                 tables and figures from results/, one script per report experiment:
+                          e1_ratelimit.py, e2_inventory.py, e3_idempotency.py, e4_worker.py, e5_scaling.py
+                          (common.py: shared helpers for e1, e3 and e5)
 deploy/aws/               Terraform for AWS Learner Lab (ALB, ECS Fargate, data host, load generator);
                           experiment.py runs an experiment there
 design_docs/              design-decisions.md (decision log), mq-contract.md (OrderReserved and queues),

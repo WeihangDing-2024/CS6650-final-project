@@ -13,7 +13,7 @@ Format:
 - Consequences: (optional) which code / docs / experiments this constrains
 ```
 
-Contents: [Global](#global) · [Redis](#redis) · [Order API](#order-api) · [Inventory](#inventory) · [MQ](#mq) · [Postgres](#postgres) · [Worker](#worker)
+Contents: [Global](#global) · [Redis](#redis) · [Order API](#order-api) · [Inventory](#inventory) · [MQ](#mq) · [Postgres](#postgres)
 
 ---
 
@@ -27,7 +27,7 @@ Contents: [Global](#global) · [Redis](#redis) · [Order API](#order-api) · [In
   - A's service template (`internal/platform`) is built on gin: the router `platform.New()` returns is a gin router. Only if every service uses gin can it adopt the template directly and get `/healthz`, `/metrics`, request ids and uniform logging.
   - If a service used the standard library `net/http` instead, its handlers would have a different signature (`func(w, r)` in the standard library, `func(c *gin.Context)` in gin), and every handler would have to be rewritten when adopting the template.
   - gin has built-in JSON body parsing and validation (`ShouldBindJSON`), JSON responses (`c.JSON`) and middleware, so the code is shorter.
-- Consequences: v1.12.0 is the reference version in every service's `go.mod`; resolve `go.mod` conflicts when merging branches with `go mod tidy`. Until the template is merged into main, Inventory calls `gin.New()` itself; after that, only `cmd/inventory/main.go` needs to change.
+- Consequences: v1.12.0 is the reference version in every service's `go.mod`; resolve `go.mod` conflicts when merging branches with `go mod tidy`.
 
 ---
 
@@ -36,11 +36,11 @@ Contents: [Global](#global) · [Redis](#redis) · [Order API](#order-api) · [In
 ### R1 Redis runs on AWS in our own container, not ElastiCache
 - Status: Decided
 - Date: 2026-11-13
-- Decision: For the final experiments, Redis is deployed on AWS, running the official `redis` image ourselves (EC2 or ECS, to be decided), with the config from `infra/redis/redis.conf`. Local development keeps using docker compose.
+- Decision: For the final experiments, Redis is deployed on AWS, running the official `redis` image ourselves on the EC2 data host of `deploy/aws` (next to RabbitMQ and Postgres), with the config from `infra/redis/redis.conf`. Local development keeps using docker compose.
 - Why:
   - Throughput and p99 from the horizontal-scaling experiments are only credible if the services and Redis are on different machines.
   - ElastiCache does not allow changing `appendonly` / `appendfsync`, and the "Redis crash and persistence" experiment needs to switch exactly those settings and kill Redis midway, so we have to run it ourselves.
-- Consequences: Every service connects to Redis through environment variables (`REDIS_URL` / `REDIS_ADDR`); `localhost` must not be hard-coded.
+- Consequences: Every service connects to Redis through environment variables (`REDIS_URL`); `localhost` must not be hard-coded.
 
 ### R2 The Order API and Inventory share one Redis instance for now
 - Status: Decided
@@ -56,7 +56,7 @@ Contents: [Global](#global) · [Redis](#redis) · [Order API](#order-api) · [In
 - Date: 2026-11-13
 - Decision: Redis is not sharded. Primary/replica failover is only an extension experiment, with at most one primary and one replica.
 - Why: The deduction Lua script touches three keys at once: `stock:{sku}`, `buyers:{sku}` and `order:{order_id}`. In a Cluster they would land in different slots, and the script would fail with a `CROSSSLOT` error.
-- Consequences: The "hot key sharding" experiment uses multiple keys of the form `stock:{sku_id}:{shard}`, still in the same instance, without relying on Cluster.
+- Consequences: A hot-key sharding experiment would use several keys of the form `stock:{sku_id}:{shard}` in the same instance, without relying on Cluster. It was planned but not run.
 
 ### R4 `order:{order_id}` changes from a String to a Hash that also stores sku_id, user_id and reserved_at
 - Status: Decided
@@ -118,7 +118,7 @@ Endpoint and behavior details are in [order-api.md](order-api.md); Redis keys ar
 ### A5 The Order API does not retry itself; when a downstream has trouble it fails fast with 503 + Retry-After
 - Status: Decided
 - Date: 2026-11-14
-- Decision: Redis calls time out after 200 ms and Inventory calls after 1 s; on a timeout or a 503 from downstream, the Order API returns 503 + `Retry-After: 1` directly, and the client retries with the same key.
+- Decision: Redis calls time out after 200 ms and Inventory calls after 2 s (raised from 1 s in #19, so it is longer than Inventory's `MQ_CONFIRM_TIMEOUT` of 1 s); on a timeout or a 503 from downstream, the Order API returns 503 + `Retry-After: 1` directly, and the client retries with the same key.
 - Why: Retrying on the server side under overload doubles the traffic on a downstream that is already slow (retry storm). Leaving retries to the client, together with the idempotency key, is safe and spreads the retries out over time.
 - Consequences: All retries seen in the retry experiment come from clients and can be counted on the Locust side.
 
@@ -157,9 +157,9 @@ Message format and handling rules are in [mq-contract.md](mq-contract.md).
 ### M1 The message body carries `reserved_at`
 - Status: Decided
 - Date: 2026-11-14
-- Decision: The OrderReserved message body contains four fields: `order_id`, `user_id`, `sku_id` and `reserved_at`.
+- Decision: The OrderReserved message body contains `order_id`, `user_id`, `sku_id`, `quantity` (always 1) and `reserved_at`.
 - Why: The database can then record both "deduction time" and "insert time"; their difference is the processing latency of the async part, which the experiment report needs. The alternative of carrying only `order_id` and letting the Worker look up the other fields in Redis was not adopted: it costs one more Redis read per order, and when Redis goes down the Worker stops too.
-- Consequences: When Inventory re-publishes, `reserved_at` must be the time of the first deduction, not the current time. How to get the original value is up to Inventory (currently `reserve.lua` returns only the status when it answers `ALREADY_RESERVED`). Getting it wrong only makes the latency of retried orders come out too small; it does not affect stock or orders.
+- Consequences: When Inventory re-publishes, `reserved_at` must be the time of the first deduction, not the current time. `reserve.lua` returns the stored `reserved_at` with `ALREADY_RESERVED`, and the database strategies read it from `order:{order_id}`. Getting it wrong only makes the latency of retried orders come out too small; it does not affect stock or orders.
 
 ### M2 Temporary failures go through a retry queue, not in-place requeue or waiting inside the Worker
 - Status: Decided
@@ -172,11 +172,11 @@ Message format and handling rules are in [mq-contract.md](mq-contract.md).
 - Cost: The Worker has to publish messages, and must "publish the copy, wait for the confirm, then ack the original"; the wait is a fixed 5 seconds, with no backoff.
 
 ### M3 At most 12 retries (about 1 minute)
-- Status: Decided (tentative; revisit once the experiment plan is set)
+- Status: Decided
 - Date: 2026-11-14
 - Decision: Once `x-retry-count` reaches 12, the message goes to the DLQ.
 - Why: An order in the DLQ has its stock deducted but is not in the database; to the user it is "I got one but the order vanished", so only orders that truly cannot be processed should go to the DLQ. 12 retries is about 1 minute, enough to cover experiments like "kill the database and bring it back up"; there is still a cap so that a permanent error misclassified as temporary does not retry forever.
-- Consequences: If Postgres or Redis is down for more than 1 minute in a failure experiment, orders from that period go to the DLQ, and this value needs to be re-evaluated.
+- Consequences: If Postgres or Redis is down for more than 1 minute in a failure experiment, orders from that period go to the DLQ, and this value needs to be re-evaluated. The failure experiments (report E4) stopped services for 60 s and no order reached the DLQ; in one 180 s outage with 20 orders, 10 were dead-lettered.
 
 ---
 
@@ -214,7 +214,7 @@ The schema is in [postgres-schema.md](postgres-schema.md).
 - Consequences: A message that violates the constraint is treated as a "permanent error" and sent to the DLQ; its stock has already been deducted, and the reconciliation script handles it.
 
 ### P4 Initial stock is recorded in `stock_baseline`
-- Status: Decided (tentative; "where the source of truth for stock lives" is pending team discussion)
+- Status: Decided
 - Date: 2026-11-14
 - Decision: Add `stock_baseline (sku_id, initial_stock, seeded_at)`, written by `seed.py` and unchanged during an experiment.
 - Why:
@@ -222,10 +222,4 @@ The schema is in [postgres-schema.md](postgres-schema.md).
   - This number does not overwrite Redis while running: orders that Redis deducted but the Worker has not written yet make the Postgres figure too high, and overwriting directly would oversell. It is only used for reconciliation checks; rebuilding Redis from Postgres requires stopping traffic and waiting for the MQ to drain first.
   - The `inventory` table is not reused: its `stock` is decremented in B's experiments, so it cannot serve as the source of truth.
   - No "stock ledger" table: there is no restocking for now. Schema changes are cheap (just `make reset`), so upgrade if restocking is ever needed.
-- Consequences: To support restocking, switch to recording increments and decrements as ledger entries, and use `INCRBY` instead of `SET` on the Redis side.
-
----
-
-## Worker
-
-(None yet)
+- Consequences: `scripts/rebuild_redis.py` rebuilds `stock:{sku_id}` from this table and refuses to run while the queues still hold messages; the Redis-loss runs of report E4 checked it. To support restocking, switch to recording increments and decrements as ledger entries, and use `INCRBY` instead of `SET` on the Redis side.

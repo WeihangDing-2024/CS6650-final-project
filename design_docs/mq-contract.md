@@ -58,7 +58,7 @@ Messages carry no request id: a request id is only meaningful inside one service
 ## Publisher contract (Inventory)
 
 - Use publisher confirms: only return 201 to the Order API after RabbitMQ confirms receipt. For what to return when the confirm fails or times out, see [inventory-api.md](inventory-api.md).
-- **Re-publishes use the original `reserved_at`**: when the Lua returns "already reserved", Inventory publishes the message again (see "Re-publish to MQ even when already reserved" in inventory-api.md). `reserved_at` must then be the time of the first deduction (the original value stored in `order:{order_id}`), not the current time, or the processing latency the Worker computes comes out too small. How to get the original value is up to Inventory (currently `reserve.lua` returns only the status when it answers "already reserved").
+- **Re-publishes use the original `reserved_at`**: when the Lua returns "already reserved", Inventory publishes the message again (see "Re-publish to MQ even when already reserved" in inventory-api.md). `reserved_at` must then be the time of the first deduction (the original value stored in `order:{order_id}`), not the current time, or the processing latency the Worker computes comes out too small. `reserve.lua` returns the stored `reserved_at` when it answers "already reserved", and the database strategies read it from `order:{order_id}`.
 - Messages are **delivered at least once**: the same order_id may be published several times, and the Worker is responsible for deduplication.
 
 ## Consumer contract (Worker)
@@ -99,8 +99,8 @@ The copy waits 5 seconds in the retry queue, then goes back to the main queue au
 An order in the DLQ: its status in Redis is still `reserved` and its stock has been deducted, but the database has no such order. The DLQ has no consumer, so messages stay there until someone handles them or `seed.py` clears it.
 
 - **Inspecting**: use the management UI (Queues → `order.reserved.dlq` → Get messages). Set Ack mode to "Nack message requeue true", or the messages are deleted once viewed. RabbitMQ records in the `x-death` header which queue the message came from and why it was dead-lettered (`rejected` or `expired`).
-- **Replaying or releasing stock**: handled by the reconciliation script (owner: C). Replay = move the message back to the main queue so the Worker processes it again; release stock = add the stock back, remove the user from `buyers:{sku_id}`, and set the status to `released`. The shovel plugin is not enabled, so the management UI has no "Move messages" button; messages can only be moved by script.
-- Before the reconciliation script handles orders stuck in `reserved`, it must check the DLQ first.
+- **Replaying or releasing stock**: not automated. `harness/reconcile.py` reports how many messages are in the DLQ after each run; handling them is manual. Replay = move the message back to the main queue so the Worker processes it again; release stock = add the stock back, remove the user from `buyers:{sku_id}`, and set the status to `released`. The shovel plugin is not enabled, so the management UI has no "Move messages" button.
+- Before releasing an order stuck in `reserved`, check the DLQ first: its message may still be there.
 
 ## Decision log
 
